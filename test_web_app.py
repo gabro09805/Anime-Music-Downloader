@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import song_service
 import web_app
 
 
@@ -22,6 +23,15 @@ class WebTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join()
+
+    def setUp(self):
+        # La cronologia non deve mai finire nella cartella dei download reale.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.history_dir = Path(tmp.name)
+        history = patch.object(web_app, "HISTORY", song_service.DownloadHistory(self.history_dir / "history.json"))
+        history.start()
+        self.addCleanup(history.stop)
 
     def request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
@@ -78,27 +88,67 @@ class WebTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(web_app, "DOWNLOAD_DIR", Path(tmp)), \
              patch.object(web_app, "get_song", return_value=song) as get_song, \
-             patch.object(web_app, "download_song", return_value=Path(tmp) / "song.mp3") as download:
+             patch.object(song_service, "download_song", return_value=Path(tmp) / "song.mp3") as download:
             status, data = self.post("/api/download", {"id": 3, "audio": "https://evil.example/a.mp3"})
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(data), {"filename": "song.mp3"})
+        self.assertEqual(json.loads(data), {"status": "scaricato", "filename": "song.mp3", "message": ""})
         get_song.assert_called_once_with(3)
-        download.assert_called_once_with(song, Path(tmp), "originale", "{artista} - {titolo}")
+        download.assert_called_once_with(song, Path(tmp), "mp3", "{Artist} - {Song Name}", "EN", None)
 
     def test_options_validation_and_download(self):
         options = {"format": "aac", "template": "{anime} - {titolo}"}
         self.assertEqual(self.post("/api/options/validate", options)[0], 200)
         self.assertEqual(self.post("/api/options/validate", {"format": "aac", "template": "{nope}"})[0], 400)
         with patch.object(web_app, "get_song", return_value={"annSongId": 3}) as lookup, \
-             patch.object(web_app, "download_song", return_value=Path("output.aac")) as download:
+             patch.object(song_service, "download_song", return_value=Path("output.aac")) as download:
             status, data = self.post("/api/download", {"id": 3, **options})
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(data)["filename"], "output.aac")
-            download.assert_called_once_with({"annSongId": 3}, web_app.DOWNLOAD_DIR, "aac", options["template"])
+            download.assert_called_once_with({"annSongId": 3}, web_app.DOWNLOAD_DIR, "aac", options["template"], "EN", None)
             lookup.reset_mock()
             status, data = self.post("/api/download", {"id": 3, "format": "wav", "template": "{titolo}"})
             self.assertEqual(status, 400)
             lookup.assert_not_called()
+
+    def test_download_language_and_row_number(self):
+        with patch.object(web_app, "get_song", return_value={"annSongId": 3}) as lookup, \
+             patch.object(song_service, "download_song", return_value=Path("output.mp3")) as download:
+            status, _ = self.post("/api/download", {
+                "id": 3, "format": "mp3", "template": "{Row Number} - {Anime}", "language": "JP", "row_number": 12
+            })
+            self.assertEqual(status, 200)
+            download.assert_called_once_with({"annSongId": 3}, web_app.DOWNLOAD_DIR, "mp3", "{Row Number} - {Anime}", "JP", 12)
+            lookup.reset_mock()
+            self.assertEqual(self.post("/api/download", {"id": 3, "language": "FR"})[0], 400)
+            self.assertEqual(self.post("/api/download", {"id": 3, "row_number": True})[0], 400)
+            lookup.assert_not_called()
+
+    def test_history_records_downloads_skips_and_failures(self):
+        song = {"annSongId": 3, "amqSongId": 30, "songName": "Song", "songArtist": "Artist",
+                "animeENName": "Anime", "audio": "file.mp3"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(web_app, "DOWNLOAD_DIR", Path(tmp)), \
+             patch.object(web_app, "get_song", return_value=song), \
+             patch.object(song_service, "copy_media", side_effect=lambda url, out: out.write(b"audio")):
+            first = json.loads(self.post("/api/download", {"id": 3})[1])
+            second = json.loads(self.post("/api/download", {"id": 3})[1])
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["Artist - Song.mp3"])
+        self.assertEqual(first["status"], "scaricato")
+        self.assertEqual(second["status"], "saltato")
+        self.assertEqual(second["filename"], "Artist - Song.mp3")
+        with patch.object(web_app, "get_song", side_effect=RuntimeError("servizio non disponibile")):
+            self.assertEqual(self.post("/api/download", {"id": 9})[0], 502)
+        status, data = self.post("/api/history", {})
+        self.assertEqual(status, 200)
+        entries = json.loads(data)["entries"]
+        self.assertEqual([e["status"] for e in entries], ["non riuscito", "saltato", "scaricato"])
+        self.assertEqual(entries[0]["annSongId"], 9)
+        self.assertIn("servizio non disponibile", entries[0]["message"])
+        self.assertEqual(entries[2]["title"], "Song")
+        self.assertNotIn("path", entries[2])
+        self.assertEqual(self.post("/api/history", {}, "http://evil.example")[0], 403)
+        self.assertEqual(self.post("/api/history/clear", {})[0], 200)
+        self.assertEqual(json.loads(self.post("/api/history", {})[1])["entries"], [])
 
     def test_denies_cross_origin_and_foreign_host(self):
         self.assertEqual(self.post("/api/download", {"id": 3}, "http://evil.example")[0], 403)
@@ -109,6 +159,42 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/download", "{}", {
             "Origin": f"http://{self.host}", "Content-Type": "text/plain"
         })[0], 415)
+
+    def test_private_network_hosts_and_origin_checks(self):
+        for address in ("192.168.1.4", "10.0.0.1", "172.16.0.1", "172.31.255.255"):
+            host = f"{address}:8080"
+            with self.subTest(address=address), patch.object(web_app, "search_songs", return_value=[]):
+                self.assertEqual(self.request("GET", "/", headers={"Host": host})[0], 200)
+                self.assertEqual(self.request("POST", "/api/search", '{"query":"abc","category":"Anime"}', {
+                    "Host": host, "Origin": f"http://{host}", "Content-Type": "application/json"
+                })[0], 200)
+                self.assertEqual(self.request("POST", "/api/search", "{}", {
+                    "Host": host, "Origin": "http://evil.example", "Content-Type": "application/json"
+                })[0], 403)
+        for host in ("172.15.255.255:8080", "172.32.0.1:8080", "8.8.8.8:8080",
+                     "192.168.1.4.evil.example:8080", "192.168.001.4:8080"):
+            with self.subTest(host=host):
+                self.assertEqual(self.request("GET", "/", headers={"Host": host})[0], 403)
+
+    def test_allowed_hosts_behind_https_reverse_proxy(self):
+        def search(host, origin):
+            with patch.object(web_app, "search_songs", return_value=[]):
+                return self.request("POST", "/api/search", '{"query":"abc","category":"Anime"}', {
+                    "Host": host, "Origin": origin, "Content-Type": "application/json"
+                })[0]
+
+        self.assertEqual(self.request("GET", "/", headers={"Host": "music.example.com"})[0], 403)
+        with patch.object(web_app, "ALLOWED_HOSTS", frozenset({"music.example.com"})):
+            self.assertEqual(self.request("GET", "/", headers={"Host": "Music.Example.com"})[0], 200)
+            self.assertEqual(search("music.example.com", "https://music.example.com"), 200)
+            self.assertEqual(search("music.example.com", "https://music.example.com:8443"), 200)
+            self.assertEqual(search("music.example.com:8443", "https://music.example.com:8443"), 200)
+            self.assertEqual(search("music.example.com:8443", "https://music.example.com:9443"), 403)
+            self.assertEqual(search("music.example.com", "https://evil.example"), 403)
+            self.assertEqual(search("music.example.com", "https://music.example.com.evil.example"), 403)
+            self.assertEqual(search("music.example.com", "ftp://music.example.com"), 403)
+            self.assertEqual(search("music.example.com", "null"), 403)
+            self.assertEqual(search("other.example.com", "https://other.example.com"), 403)
 
     def test_download_and_upstream_errors_are_visible(self):
         with patch.object(web_app, "get_song", side_effect=ValueError("traccia non trovata")):

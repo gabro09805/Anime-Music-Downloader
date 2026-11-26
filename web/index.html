@@ -51,7 +51,6 @@
         <h2 id="options-title">Opzioni di output</h2>
         <label>Formato audio
           <select id="output-format">
-            <option value="originale">Originale (MP3 per video)</option>
             <option value="mp3">MP3</option>
             <option value="aac">AAC</option>
           </select>
@@ -62,8 +61,9 @@
         <label>Nome anime visualizzato
           <select id="anime-language"><option value="EN">Inglese (EN)</option><option value="JP">Giapponese (JP)</option></select>
         </label>
-        <p>Segnaposto: <code>{anime}</code>, <code>{titolo}</code>, <code>{artista}</code>, <code>{anno}</code>, <code>{season}</code>, <code>{tipo}</code>.</p>
-        <p>Esempio: <code>{anime} - {titolo} - {artista}</code>. L'estensione viene aggiunta automaticamente.</p>
+        <p>Segnaposto disponibili (stessi nomi delle colonne):</p>
+        <p><code>{Row Number}</code>, <code>{ANN ID}</code>, <code>{ANN Song ID}</code>, <code>{AMQ Song ID}</code>, <code>{Season}</code>, <code>{Anno}</code>, <code>{Anime Type}</code>, <code>{Anime}</code>, <code>{Broadcast}</code>, <code>{Song Type}</code>, <code>{Performance}</code>, <code>{Song Name}</code>, <code>{Artist}</code>, <code>{Composer}</code>, <code>{Arranger}</code>, <code>{Difficulty}</code>, <code>{Length}</code>, <code>{Sorgente}</code>.</p>
+        <p>Esempio: <code>{Anime} - {Song Name} - {Artist}</code>. L'estensione viene aggiunta automaticamente.</p>
         <p id="options-error" role="alert"></p>
         <div class="dialog-actions">
           <button type="button" id="cancel-options">Annulla</button>
@@ -80,8 +80,8 @@
         </div>
       </div>
       <p id="status" role="status" aria-live="polite">Inserisci un termine per iniziare.</p>
-      <div class="table-wrap">
-        <table>
+      <div class="table-wrap results-wrap">
+        <table id="results-table">
           <thead><tr id="result-header">
             <th><input type="checkbox" id="select-all" aria-label="Seleziona tutte le tracce disponibili"></th>
           </tr></thead>
@@ -89,6 +89,30 @@
         </table>
       </div>
       <div id="errors" role="alert"></div>
+    </section>
+    <section id="history-section" aria-labelledby="history-title">
+      <div class="section-header">
+        <div><h2 id="history-title">Cronologia download</h2><p id="history-summary">Caricamento...</p></div>
+        <div class="result-actions">
+          <label class="inline">Mostra
+            <select id="history-filter">
+              <option value="">Tutti</option>
+              <option value="scaricato">Scaricati</option>
+              <option value="saltato">Saltati (duplicati)</option>
+              <option value="non riuscito">Non riusciti</option>
+            </select>
+          </label>
+          <button id="history-refresh" type="button">Aggiorna</button>
+          <button id="history-clear" type="button">Svuota cronologia</button>
+        </div>
+      </div>
+      <p id="history-error" role="alert"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Data</th><th>Esito</th><th>Titolo</th><th>Artista</th><th>Anime</th><th>File / Dettagli</th></tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
     </section>
     <dialog id="columns-dialog" aria-labelledby="columns-title">
       <h2 id="columns-title">Colonne visibili</h2>

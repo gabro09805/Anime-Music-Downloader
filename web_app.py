@@ -2,27 +2,52 @@ import json
 import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from song_service import DEFAULT_TEMPLATE, advanced_search, anime_year, download_song, get_song, search_songs, validate_options
+from song_service import (DEFAULT_TEMPLATE, STATUS_FAILED, DownloadHistory, advanced_search, anime_year,
+                          download_with_history, get_song, search_songs, validate_options)
 
 
 ROOT = Path(__file__).resolve().parent
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/downloads"))
+HISTORY = DownloadHistory(os.environ.get("HISTORY_FILE") or DOWNLOAD_DIR / ".cronologia-download.json")
+API_PATHS = ("/api/search", "/api/download", "/api/options/validate", "/api/history", "/api/history/clear")
+HISTORY_FIELDS = ("time", "status", "annSongId", "title", "artist", "anime", "file", "message")
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 MAX_REQUEST_SIZE = 16384
+PRIVATE_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+# Nomi host aggiuntivi (es. il dominio pubblicato tramite reverse proxy), separati da virgole.
+ALLOWED_HOSTS = frozenset(
+    name.strip().lower().rstrip(".") for name in os.environ.get("ALLOWED_HOSTS", "").split(",") if name.strip()
+)
+
+
+def same_origin(origin, host):
+    """L'Origin deve indicare lo stesso host della richiesta, in HTTP o HTTPS (dietro reverse proxy)."""
+    if origin.scheme not in ("http", "https") or origin.path or origin.query or origin.fragment:
+        return False
+    if origin.username or origin.password or not origin.hostname or origin.hostname != host.hostname:
+        return False
+    # Un proxy può inoltrare l'Host senza porta (es. HTTPS esposto su una porta non standard).
+    return host.port is None or origin.port == host.port
 
 
 class Handler(BaseHTTPRequestHandler):
     def valid_host(self):
         try:
             host = urlsplit("//" + self.headers.get("Host", ""))
-            return (host.hostname in ("localhost", "127.0.0.1", "::1")
+            hostname = host.hostname
+            allowed_host = hostname in ("localhost", "127.0.0.1", "::1") or hostname in ALLOWED_HOSTS
+            if not allowed_host and hostname:
+                address = IPv4Address(hostname)
+                allowed_host = any(address in network for network in PRIVATE_NETWORKS)
+            return (allowed_host
                     and not host.username and not host.password and (host.port is None or host.port > 0)
                     and not host.path and not host.query and not host.fragment)
         except ValueError:
@@ -58,17 +83,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_data(200, data, content_type)
 
     def do_POST(self):
-        if self.path not in ("/api/search", "/api/download", "/api/options/validate"):
+        if self.path not in API_PATHS:
             self.send_json(404, {"error": "Operazione non trovata."})
             return
         try:
             origin = urlsplit(self.headers.get("Origin", ""))
+            host = urlsplit("//" + self.headers.get("Host", ""))
+            allowed = self.valid_host() and same_origin(origin, host)
         except ValueError:
-            self.send_json(403, {"error": "Origine della richiesta non autorizzata."})
-            return
-        host = self.headers.get("Host", "")
-        if (not self.valid_host() or origin.scheme != "http" or origin.netloc != host
-                or origin.path or origin.query or origin.fragment):
+            allowed = False
+        if not allowed:
             self.send_json(403, {"error": "Origine della richiesta non autorizzata."})
             return
         if self.headers.get_content_type() != "application/json":
@@ -100,21 +124,43 @@ class Handler(BaseHTTPRequestHandler):
                      "details": song}
                     for song in songs
                 ]})
+            elif self.path == "/api/history":
+                self.send_json(200, {"entries": [{field: entry.get(field) for field in HISTORY_FIELDS}
+                                                 for entry in HISTORY.entries()]})
+            elif self.path == "/api/history/clear":
+                HISTORY.clear()
+                self.send_json(200, {"ok": True})
             elif self.path == "/api/options/validate":
                 validate_options(body.get("format"), body.get("template"))
                 self.send_json(200, {"ok": True})
             else:
-                output_format = body.get("format", "originale")
-                template = body.get("template", DEFAULT_TEMPLATE)
-                validate_options(output_format, template)
-                song = get_song(body.get("id"))
-                path = download_song(song, DOWNLOAD_DIR, output_format, template)
-                self.send_json(200, {"filename": path.name})
+                self.download(body)
         except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             self.send_json(400, {"error": str(exc)})
         except (RuntimeError, OSError) as exc:
             logging.exception("Operazione non riuscita")
             self.send_json(502, {"error": str(exc)})
+
+
+    def download(self, body):
+        try:
+            output_format = body.get("format", "mp3")
+            template = body.get("template", DEFAULT_TEMPLATE)
+            validate_options(output_format, template)
+            language = body.get("language", "EN")
+            row_number = body.get("row_number")
+            if not isinstance(language, str) or language not in ("EN", "JP"):
+                raise ValueError("Lingua del nome anime non valida.")
+            if row_number is not None and (type(row_number) is not int or row_number <= 0):
+                raise ValueError("Numero di riga non valido.")
+            song = get_song(body.get("id"))
+        except (ValueError, RuntimeError, OSError) as exc:
+            # Anche le richieste fallite prima di trovare la traccia compaiono nella cronologia.
+            song_id = body.get("id")
+            HISTORY.add({"annSongId": song_id if type(song_id) is int else None}, STATUS_FAILED, message=str(exc))
+            raise
+        entry = download_with_history(HISTORY, song, DOWNLOAD_DIR, output_format, template, language, row_number)
+        self.send_json(200, {"status": entry["status"], "filename": entry["file"], "message": entry["message"]})
 
 
 def main():

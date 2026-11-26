@@ -1,9 +1,12 @@
 import json
+import os
 import re
 import shutil
 import string
 import subprocess
 import tempfile
+import threading
+from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlparse
@@ -11,7 +14,14 @@ from urllib.request import Request, urlopen
 
 
 API_URL = "https://anisongdb.com/api/search_request"
-MEDIA_BASE = "https://nawdist.animemusicquiz.com/"
+# Server dei file di AMQ: eudist (Europa) è il più veloce dall'Italia; naedist e nawdist
+# (Nord America est/ovest) sono usati solo se il precedente non risponde o restituisce un errore.
+MEDIA_BASES = (
+    "https://eudist.animemusicquiz.com/",
+    "https://naedist.animemusicquiz.com/",
+    "https://nawdist.animemusicquiz.com/",
+)
+MEDIA_BASE = MEDIA_BASES[0]
 HEADERS = {"User-Agent": "AnimeMusicDownloader/1.0", "X-Client-Id": "AnimeMusicDownloader"}
 SEARCH_FIELDS = {
     "Anime": "anime_search_filter",
@@ -19,9 +29,29 @@ SEARCH_FIELDS = {
     "Artista": "artist_search_filter",
     "Compositore": "composer_search_filter",
 }
-DEFAULT_TEMPLATE = "{artista} - {titolo}"
-OUTPUT_FORMATS = ("originale", "mp3", "aac")
-TEMPLATE_FIELDS = ("anime", "titolo", "artista", "anno", "season", "tipo")
+DEFAULT_TEMPLATE = "{Artist} - {Song Name}"
+OUTPUT_FORMATS = ("mp3", "aac")
+TEMPLATE_COLUMNS = (
+    "Row Number", "ANN ID", "ANN Song ID", "AMQ Song ID", "Season", "Anno",
+    "Anime Type", "Anime", "Broadcast", "Song Type", "Performance", "Song Name",
+    "Artist", "Composer", "Arranger", "Difficulty", "Length", "Sorgente",
+)
+TEMPLATE_ALIASES = {
+    "anime": "Anime", "titolo": "Song Name", "artista": "Artist",
+    "anno": "Anno", "season": "Season", "tipo": "Song Type",
+    "Titolo": "Song Name", "Artista": "Artist", "Tipo": "Song Type",
+}
+TEMPLATE_FIELDS = TEMPLATE_COLUMNS + tuple(TEMPLATE_ALIASES)
+HISTORY_LIMIT = 2000
+STATUS_DOWNLOADED, STATUS_SKIPPED, STATUS_FAILED = "scaricato", "saltato", "non riuscito"
+
+
+class AlreadyDownloaded(Exception):
+    """La traccia è già presente: il download viene saltato, non è un errore."""
+
+    def __init__(self, path, message):
+        super().__init__(message)
+        self.path = Path(path)
 
 
 def anime_year(song):
@@ -160,7 +190,8 @@ def get_song(song_id):
     raise ValueError("Traccia non trovata su AnisongDB.")
 
 
-def media_url(value):
+def media_urls(value):
+    """URL candidati per un file: prima il server europeo, poi gli altri come riserva."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("File multimediale non disponibile.")
     value = value.strip()
@@ -168,10 +199,14 @@ def media_url(value):
     if parsed.scheme or parsed.netloc:
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError("URL multimediale non valido: è richiesto HTTPS.")
-        return value
+        return [value]
     if value in (".", "..") or "/" in value or "\\" in value or ".." in value:
         raise ValueError("Nome del file multimediale non valido.")
-    return MEDIA_BASE + quote(value, safe="")
+    return [base + quote(value, safe="") for base in MEDIA_BASES]
+
+
+def media_url(value):
+    return media_urls(value)[0]
 
 
 def safe_filename(value):
@@ -198,15 +233,104 @@ def validate_options(output_format, template):
             raise ValueError("Segnaposto non valido. Usa: " + ", ".join("{" + name + "}" for name in TEMPLATE_FIELDS))
 
 
-def filename_for_song(song, template):
-    values = {
-        "anime": song.get("animeENName") or song.get("animeJPName") or "Anime sconosciuto",
-        "titolo": song.get("songName") or "Senza titolo",
-        "artista": song.get("songArtist") or "Artista sconosciuto",
-        "anno": anime_year(song) or "Anno sconosciuto",
-        "season": song.get("animeVintage") or "Season sconosciuta",
-        "tipo": song.get("songType") or "Tipo sconosciuto",
+def anime_name(song, language="EN"):
+    if language == "JP":
+        return song.get("animeJPName") or song.get("animeENName")
+    return song.get("animeENName") or song.get("animeJPName")
+
+
+def song_metadata(song, language="EN"):
+    """Tag da scrivere nel file (chiavi nel formato di FFmpeg); i valori vuoti vengono omessi."""
+    def text(value):
+        return str(value).strip() if value is not None else ""
+
+    arranger = text(song.get("songArranger"))
+    comment = " - ".join(part for part in (
+        text(song.get("songType")), text(song.get("animeVintage")),
+        f"Arrangiamento: {arranger}" if arranger else "",
+    ) if part)
+    tags = {
+        "title": text(song.get("songName")),
+        "artist": text(song.get("songArtist")),
+        "album": text(anime_name(song, language)),
+        "composer": text(song.get("songComposer")),
+        "date": anime_year(song),
+        "genre": "Anime",
+        "comment": comment,
     }
+    # I caratteri di controllo non sono ammessi nei tag e romperebbero gli argomenti di FFmpeg.
+    return {key: re.sub(r"[\x00-\x1f]", " ", value) for key, value in tags.items() if value}
+
+
+ID3_FRAMES = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "composer": "TCOM",
+              "date": "TYER", "genre": "TCON", "comment": "COMM"}
+
+
+def id3_tag(tags):
+    """Tag ID3v2.3 con testo UTF-16, il formato letto da Windows e dalla maggior parte dei lettori."""
+    frames = b""
+    for key, value in tags.items():
+        frame_id = ID3_FRAMES.get(key)
+        if not frame_id:
+            continue
+        encoded = value.encode("utf-16")
+        # COMM: codifica, lingua, descrizione vuota (solo BOM + terminatore), testo.
+        data = (b"\x01eng" + "".encode("utf-16") + b"\x00\x00" + encoded if frame_id == "COMM"
+                else b"\x01" + encoded)
+        frames += frame_id.encode("ascii") + len(data).to_bytes(4, "big") + b"\x00\x00" + data
+    size = len(frames)
+    synchsafe = bytes((size >> shift) & 0x7F for shift in (21, 14, 7, 0))
+    return b"ID3\x03\x00\x00" + synchsafe + frames
+
+
+def strip_id3(data):
+    """Rimuove un eventuale tag ID3v2 già presente all'inizio del file MP3."""
+    if len(data) >= 10 and data[:3] == b"ID3" and all(byte < 0x80 for byte in data[6:10]):
+        size = sum(byte << shift for byte, shift in zip(data[6:10], (21, 14, 7, 0))) + 10
+        if data[5] & 0x10:
+            size += 10
+        return data[size:]
+    return data
+
+
+def ffmpeg_metadata_args(tags, extension):
+    args = ["-map_metadata", "-1"]
+    for key, value in tags.items():
+        args += ["-metadata", f"{key}={value}"]
+    return args + (["-write_id3v2", "1"] if extension == ".aac" else ["-id3v2_version", "3"])
+
+
+def filename_for_song(song, template, language="EN", row_number=None):
+    if not isinstance(language, str) or language not in ("EN", "JP"):
+        raise ValueError("Lingua del nome anime non valida.")
+    if row_number is not None and (type(row_number) is not int or row_number <= 0):
+        raise ValueError("Numero di riga non valido.")
+    anime = anime_name(song, language)
+    dub, rebroadcast = song.get("isDub"), song.get("isRebroadcast")
+    broadcast = "Dub/Rebroadcast" if dub and rebroadcast else "Dub" if dub else "Rebroadcast" if rebroadcast else "Normal"
+    values = {
+        "Row Number": row_number,
+        "ANN ID": song.get("annId"),
+        "ANN Song ID": song.get("annSongId"),
+        "AMQ Song ID": song.get("amqSongId"),
+        "Season": song.get("animeVintage") or "Season sconosciuta",
+        "Anno": anime_year(song) or "Anno sconosciuto",
+        "Anime Type": song.get("animeType"),
+        "Anime": anime or "Anime sconosciuto",
+        "Broadcast": broadcast,
+        "Song Type": song.get("songType") or "Tipo sconosciuto",
+        "Performance": song.get("songCategory"),
+        "Song Name": song.get("songName") or "Senza titolo",
+        "Artist": song.get("songArtist") or "Artista sconosciuto",
+        "Composer": song.get("songComposer"),
+        "Arranger": song.get("songArranger"),
+        "Difficulty": song.get("songDifficulty"),
+        "Length": song.get("songLength"),
+        "Sorgente": "Audio" if song.get("audio") else "Video" if song.get("HQ") or song.get("MQ") else "Non disponibile",
+    }
+    values = {key: "Non disponibile" if value is None or value == "" else str(value)
+              for key, value in values.items()}
+    values.update({alias: values[column] for alias, column in TEMPLATE_ALIASES.items()})
     return safe_filename(template.format_map(values))
 
 
@@ -230,7 +354,21 @@ def copy_media(url, output):
         raise RuntimeError(f"Download non riuscito: {exc}") from exc
 
 
-def download_song(song, directory, output_format="originale", template=DEFAULT_TEMPLATE):
+def copy_from_mirrors(urls, output):
+    """Prova i server nell'ordine indicato; se uno fallisce riparte da zero con il successivo."""
+    errors = []
+    for url in urls:
+        try:
+            copy_media(url, output)
+            return
+        except RuntimeError as exc:
+            errors.append(f"{urlparse(url).hostname}: {exc}")
+            output.seek(0)
+            output.truncate()
+    raise RuntimeError("Download non riuscito da tutti i server: " + "; ".join(errors))
+
+
+def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLATE, language="EN", row_number=None):
     validate_options(output_format, template)
     directory = Path(directory)
     if not directory.is_dir():
@@ -239,38 +377,150 @@ def download_song(song, directory, output_format="originale", template=DEFAULT_T
     video = song.get("HQ") or song.get("MQ")
     if not audio and not video:
         raise ValueError("Nessun file audio o video disponibile per questa traccia.")
-    source = media_url(audio or video)
-    name = filename_for_song(song, template)
+    sources = media_urls(audio or video)
+    source = sources[0]
+    name = filename_for_song(song, template, language, row_number)
+    tags = song_metadata(song, language)
     original_extension = Path(urlparse(source).path).suffix.lower() if audio else ""
     if audio and original_extension not in {".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac", ".aac"}:
         raise ValueError("Formato audio non riconosciuto.")
-    extension = (original_extension if audio else ".mp3") if output_format == "originale" else f".{output_format}"
+    # Se l'audio di origine è già nel formato richiesto viene copiato così com'è, senza ricodifica.
+    extension = f".{output_format}"
     needs_conversion = not audio or extension != original_extension
     ffmpeg = shutil.which("ffmpeg") if needs_conversion else None
     if needs_conversion and not ffmpeg:
         raise RuntimeError("Questa traccia richiede FFmpeg per convertire o estrarre l'audio.")
-    path, output = reserve_output(directory, name, extension)
+    existing = directory / f"{name}{extension}"
+    if existing.exists():
+        raise AlreadyDownloaded(existing, f"Esiste già il file {existing.name}.")
+    # Il file viene scritto come ".nome.ext.part" e prende il nome definitivo solo a download concluso,
+    # così nella cartella non compare un file finale vuoto o incompleto mentre il lavoro è in corso.
+    part_path, output = reserve_output(directory, f".{name}{extension}", ".part")
+    path = None
     try:
         if not needs_conversion:
             with output:
-                copy_media(source, output)
+                copy_from_mirrors(sources, output)
+            if extension == ".mp3":
+                # Il tag ID3 va all'inizio del file: il file (pochi MB) viene riscritto con i nuovi metadati.
+                part_path.write_bytes(id3_tag(tags) + strip_id3(part_path.read_bytes()))
         else:
             output.close()
             with tempfile.TemporaryDirectory(prefix="anime-music-") as tmp:
                 media_path = Path(tmp) / "media"
                 with media_path.open("wb") as downloaded:
-                    copy_media(source, downloaded)
-                codec_args = ["-codec:a", "aac", "-b:a", "192k"] if extension == ".aac" else ["-codec:a", "libmp3lame", "-q:a", "2"]
+                    copy_from_mirrors(sources, downloaded)
+                codec_args = (["-codec:a", "aac", "-b:a", "192k", "-f", "adts"] if extension == ".aac"
+                              else ["-codec:a", "libmp3lame", "-q:a", "2", "-f", "mp3"])
                 result = subprocess.run(
                     [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                     "-i", str(media_path), "-vn", *codec_args, str(path)],
+                     "-i", str(media_path), "-vn", *codec_args,
+                     *ffmpeg_metadata_args(tags, extension), str(part_path)],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 if result.returncode:
                     raise RuntimeError(f"FFmpeg non è riuscito a estrarre l'audio: {result.stderr.strip()}")
+        # reserve_output crea il nome finale in modo esclusivo; poi il contenuto completo lo sostituisce.
+        path, placeholder = reserve_output(directory, name, extension)
+        placeholder.close()
+        os.replace(part_path, path)
         return path
     except Exception:
         output.close()
-        path.unlink(missing_ok=True)
+        part_path.unlink(missing_ok=True)
+        if path is not None:
+            path.unlink(missing_ok=True)
         raise
+
+
+def song_key(song):
+    """La stessa canzone può comparire in più anime: amqSongId la identifica, annSongId è il ripiego."""
+    for field in ("amqSongId", "annSongId"):
+        value = song.get(field)
+        if type(value) is int and value > 0:
+            return f"{field}:{value}"
+    return None
+
+
+class DownloadHistory:
+    """Cronologia dei download salvata in un file JSON, usata anche per evitare i duplicati."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, UnicodeError):
+            # Un file danneggiato viene conservato a parte invece di essere sovrascritto.
+            self.path.replace(self.path.with_name(self.path.name + ".danneggiato"))
+            return []
+        return [entry for entry in data if isinstance(entry, dict)] if isinstance(data, list) else []
+
+    def _save(self, entries):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_name(self.path.name + ".tmp")
+        temp.write_text(json.dumps(entries[-HISTORY_LIMIT:], ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(temp, self.path)
+
+    def entries(self):
+        """Voci dalla più recente alla più vecchia."""
+        with self.lock:
+            return list(reversed(self._load()))
+
+    def clear(self):
+        with self.lock:
+            self._save([])
+
+    def add(self, song, status, path=None, message=""):
+        anime = song.get("animeENName") or song.get("animeJPName") or ""
+        entry = {
+            "time": datetime.now().isoformat(timespec="seconds"),
+            "status": status,
+            "key": song_key(song),
+            "annSongId": song.get("annSongId"),
+            "title": song.get("songName") or "",
+            "artist": song.get("songArtist") or "",
+            "anime": anime,
+            "file": Path(path).name if path else "",
+            "path": str(path) if path else "",
+            "message": message,
+        }
+        with self.lock:
+            entries = self._load()
+            entries.append(entry)
+            self._save(entries)
+        return entry
+
+    def downloaded_file(self, song):
+        """Percorso di un download precedente della stessa canzone ancora presente su disco."""
+        key = song_key(song)
+        if key is None:
+            return None
+        with self.lock:
+            entries = self._load()
+        for entry in reversed(entries):
+            if entry.get("key") == key and entry.get("status") == STATUS_DOWNLOADED and entry.get("path"):
+                path = Path(entry["path"])
+                if path.is_file():
+                    return path
+        return None
+
+
+def download_with_history(history, song, directory, *args):
+    """Scarica la traccia saltando i duplicati e registra sempre l'esito nella cronologia."""
+    try:
+        previous = history.downloaded_file(song)
+        if previous is not None:
+            raise AlreadyDownloaded(previous, f"Già scaricata come {previous.name}.")
+        path = download_song(song, directory, *args)
+    except AlreadyDownloaded as exc:
+        return history.add(song, STATUS_SKIPPED, exc.path, str(exc))
+    except Exception as exc:
+        history.add(song, STATUS_FAILED, message=str(exc))
+        raise
+    return history.add(song, STATUS_DOWNLOADED, path)

@@ -4,12 +4,27 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from song_service import DEFAULT_TEMPLATE, OUTPUT_FORMATS, SEARCH_FIELDS, anime_year, download_song, search_songs, validate_options
+from song_service import (OUTPUT_FORMATS, SEARCH_FIELDS, STATUS_SKIPPED, DownloadHistory, anime_year,
+                          download_with_history, search_songs, validate_options)
+
+HISTORY_FILE = Path.home() / ".anime-music-downloader" / "cronologia.json"
 
 
 def natural_key(value):
     return [(1, int(part)) if part.isdigit() else (0, part.casefold())
             for part in re.split(r"(\d+)", value)]
+
+
+def add_scrollbars(frame, table):
+    """Barre verticale e orizzontale: con colonne a larghezza fissa, se non entrano si scorre di lato."""
+    vertical = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+    horizontal = ttk.Scrollbar(frame, orient="horizontal", command=table.xview)
+    table.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+    table.grid(row=0, column=0, sticky="nsew")
+    vertical.grid(row=0, column=1, sticky="ns")
+    horizontal.grid(row=1, column=0, sticky="ew")
+    frame.rowconfigure(0, weight=1)
+    frame.columnconfigure(0, weight=1)
 
 
 class Application(tk.Tk):
@@ -19,12 +34,13 @@ class Application(tk.Tk):
         self.geometry("1050x600")
         self.minsize(720, 420)
         self.events = queue.Queue()
+        self.history = DownloadHistory(HISTORY_FILE)
         self.songs = []
         self.sort_column = None
         self.sort_ascending = True
         self.column_titles = {}
-        self.output_format = "originale"
-        self.filename_template = DEFAULT_TEMPLATE
+        self.output_format = "mp3"
+        self.filename_template = "{Artista} - {Titolo}"
         self.directory = tk.StringVar(value=str(Path.home() / "Downloads"))
         self.query = tk.StringVar()
         self.category = tk.StringVar(value="Anime")
@@ -47,6 +63,7 @@ class Application(tk.Tk):
         self.search_button.pack(side="left", padx=(8, 0))
         self.options_button = ttk.Button(search, text="Opzioni", command=self.show_options)
         self.options_button.pack(side="left", padx=(8, 0))
+        ttk.Button(search, text="Cronologia", command=self.show_history).pack(side="left", padx=(8, 0))
         entry.focus_set()
 
         columns = ("anime", "season", "anno", "tipo", "titolo", "artista", "disponibilita")
@@ -60,11 +77,8 @@ class Application(tk.Tk):
         ]:
             self.column_titles[column] = title
             self.table.heading(column, text=title, command=lambda name=column: self.sort_results(name))
-            self.table.column(column, width=width, minwidth=60)
-        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        self.table.configure(yscrollcommand=scroll.set)
-        self.table.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+            self.table.column(column, width=width, minwidth=60, stretch=False)
+        add_scrollbars(table_frame, self.table)
         destination = ttk.Frame(frame)
         destination.pack(fill="x")
         ttk.Label(destination, text="Cartella:").pack(side="left")
@@ -112,9 +126,9 @@ class Application(tk.Tk):
                      state="readonly").pack(fill="x", pady=(4, 12))
         ttk.Label(frame, text="Modello nome file (senza estensione)").pack(anchor="w")
         ttk.Entry(frame, textvariable=template, width=55).pack(fill="x", pady=(4, 8))
-        ttk.Label(frame, text="Segnaposto: {anime}, {titolo}, {artista}, {anno}, {season}, {tipo}",
+        ttk.Label(frame, text="Segnaposto: {Anime}, {Season}, {Anno}, {Tipo}, {Titolo}, {Artista}, {Sorgente}",
                   wraplength=430).pack(anchor="w")
-        ttk.Label(frame, text="Esempio: {anime} - {titolo} - {artista}\n"
+        ttk.Label(frame, text="Esempio: {Anime} - {Titolo} - {Artista}\n"
                   "Le opzioni valgono fino alla chiusura dell'applicazione.",
                   wraplength=430).pack(anchor="w", pady=8)
 
@@ -132,6 +146,59 @@ class Application(tk.Tk):
         buttons.pack(anchor="e", pady=(8, 0))
         ttk.Button(buttons, text="Annulla", command=dialog.destroy).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Salva", command=save).pack(side="left")
+
+    def show_history(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Cronologia download")
+        dialog.geometry("950x450")
+        dialog.transient(self)
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        summary = tk.StringVar()
+        ttk.Label(frame, textvariable=summary).pack(anchor="w")
+        columns = (("time", "Data", 140), ("status", "Esito", 90), ("title", "Titolo", 200),
+                   ("artist", "Artista", 160), ("anime", "Anime", 160), ("details", "File / Dettagli", 300))
+        table_frame = ttk.Frame(frame)
+        table_frame.pack(fill="both", expand=True, pady=8)
+        table = ttk.Treeview(table_frame, columns=[column[0] for column in columns], show="headings")
+        for name, title, width in columns:
+            table.heading(name, text=title)
+            table.column(name, width=width, minwidth=60, stretch=False)
+        add_scrollbars(table_frame, table)
+
+        def refresh():
+            table.delete(*table.get_children())
+            try:
+                entries = self.history.entries()
+            except OSError as exc:
+                summary.set(f"Impossibile leggere la cronologia: {exc}")
+                return
+            counts = {}
+            for entry in entries:
+                status = str(entry.get("status") or "")
+                counts[status] = counts.get(status, 0) + 1
+                title = entry.get("title") or (f"ANN Song ID {entry['annSongId']}" if entry.get("annSongId") else "")
+                details = " — ".join(str(value) for value in (entry.get("file"), entry.get("message")) if value)
+                table.insert("", "end", values=(str(entry.get("time", "")).replace("T", " "), status, title,
+                                                entry.get("artist", ""), entry.get("anime", ""), details))
+            summary.set(f"{counts.get('scaricato', 0)} scaricati, {counts.get('saltato', 0)} saltati, "
+                        f"{counts.get('non riuscito', 0)} non riusciti" if entries else "Nessun download registrato.")
+
+        def clear():
+            if messagebox.askyesno("Cronologia", "Svuotare la cronologia? I file scaricati restano nella cartella.",
+                                   parent=dialog):
+                try:
+                    self.history.clear()
+                except OSError as exc:
+                    messagebox.showerror("Cronologia", str(exc), parent=dialog)
+                refresh()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="e")
+        ttk.Button(buttons, text="Aggiorna", command=refresh).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Svuota cronologia", command=clear).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Chiudi", command=dialog.destroy).pack(side="left")
+        refresh()
 
     def _busy(self, busy):
         state = "disabled" if busy else "normal"
@@ -171,16 +238,19 @@ class Application(tk.Tk):
 
         def worker():
             errors = []
-            completed = 0
+            completed = skipped = 0
             for index, song in enumerate(selected, 1):
                 title = str(song.get("songName") or "Senza titolo")
                 self.events.put(("status", f"Download {index}/{len(selected)}: {title}"))
                 try:
-                    download_song(song, directory, output_format, template)
-                    completed += 1
+                    entry = download_with_history(self.history, song, directory, output_format, template)
+                    if entry["status"] == STATUS_SKIPPED:
+                        skipped += 1
+                    else:
+                        completed += 1
                 except Exception as exc:
                     errors.append(f"{title}: {exc}")
-            self.events.put(("downloads", (completed, len(selected), errors)))
+            self.events.put(("downloads", (completed, skipped, len(selected), errors)))
         threading.Thread(target=worker, daemon=True).start()
 
     def _process_events(self):
@@ -208,13 +278,14 @@ class Application(tk.Tk):
                     self.status.set("Operazione non riuscita.")
                     messagebox.showerror("Errore", value, parent=self)
                 elif event == "downloads":
-                    completed, total, errors = value
+                    completed, skipped, total, errors = value
                     self._busy(False)
-                    self.status.set(f"Download completati: {completed}/{total}.")
+                    summary = (f"Download terminati: {completed} scaricati, {skipped} saltati perché già presenti, "
+                               f"{len(errors)} non riusciti (su {total}).")
+                    self.status.set(summary)
                     if errors:
-                        messagebox.showerror("Download", f"Completati: {completed}/{total}\n\n" + "\n".join(errors), parent=self)
-                    else:
-                        messagebox.showinfo("Download", f"Scaricate {completed} tracce.", parent=self)
+                        messagebox.showerror("Download", summary + "\n\n" + "\n".join(errors), parent=self)
+                    self.show_history()
         except queue.Empty:
             pass
         self.after(100, self._process_events)

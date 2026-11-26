@@ -20,7 +20,7 @@ const optionsError = document.querySelector("#options-error");
 const saveOptions = document.querySelector("#save-options");
 const cancelOptions = document.querySelector("#cancel-options");
 const storageKey = "animeMusicOutputOptions";
-let options = {format: "originale", template: "{artista} - {titolo}", language: "EN"};
+let options = {format: "mp3", template: "{Artist} - {Song Name}", language: "EN"};
 let busy = false;
 let sortColumn = null;
 let sortAscending = true;
@@ -100,7 +100,7 @@ function mediaUrl(value) {
     } catch { return ""; }
   }
   if (clean.includes("..") || /[\/\\]/.test(clean) || clean.includes(":")) return "";
-  return `https://nawdist.animemusicquiz.com/${encodeURIComponent(clean)}`;
+  return `https://eudist.animemusicquiz.com/${encodeURIComponent(clean)}`;
 }
 
 function addLink(container, label, url) {
@@ -212,6 +212,7 @@ function buildRow(song, index) {
   checkbox.type = "checkbox"; checkbox.value = song.id;
   checkbox.dataset.available = String(Number.isSafeInteger(song.id) && song.id > 0 && Boolean(song.source));
   checkbox.dataset.title = song.title || "Senza titolo";
+  checkbox.dataset.rowNumber = String(index + 1);
   checkbox.disabled = true;
   checkbox.setAttribute("aria-label", `Seleziona ${checkbox.dataset.title}`);
   checkbox.addEventListener("change", updateSelection);
@@ -400,8 +401,10 @@ try {
   const saved = localStorage.getItem(storageKey);
   if (saved !== null) {
     const parsed = JSON.parse(saved);
+    // Il vecchio formato "originale" non esiste più: equivale a MP3, che non riconverte un MP3 di origine.
+    if (parsed && parsed.format === "originale") parsed.format = "mp3";
     if (!parsed || typeof parsed.format !== "string" || typeof parsed.template !== "string" ||
-        !["originale", "mp3", "aac"].includes(parsed.format)) {
+        !["mp3", "aac"].includes(parsed.format)) {
       throw new Error("Impostazioni salvate non valide.");
     }
     options = {...options, ...parsed, language: parsed.language === "JP" ? "JP" : "EN"};
@@ -487,6 +490,7 @@ function setBusy(value) {
   searchButton.disabled = value;
   optionsButton.disabled = value;
   selectAll.disabled = value;
+  document.querySelector("#history-clear").disabled = value;
   results.querySelectorAll('input[type="checkbox"]').forEach(box => {
     box.disabled = value || box.dataset.available !== "true";
   });
@@ -546,17 +550,92 @@ downloadButton.addEventListener("click", async () => {
   errors.textContent = "";
   const failures = [];
   let completed = 0;
+  let skipped = 0;
   for (const [index, box] of selected.entries()) {
-    status.textContent = `Download ${index + 1}/${selected.length}: ${box.dataset.title}`;
+    const label = `Download ${index + 1}/${selected.length}: ${box.dataset.title}`;
+    const started = Date.now();
+    status.textContent = label;
+    // Le tracce video vanno scaricate per intero e convertite: mostra che il lavoro è ancora in corso.
+    const timer = setInterval(() => {
+      status.textContent = `${label} (${Math.round((Date.now() - started) / 1000)} s)`;
+    }, 1000);
     try {
-      await post("/api/download", {id: Number(box.value), ...options});
+      const result = await post("/api/download", {id: Number(box.value), row_number: Number(box.dataset.rowNumber), ...options});
       box.checked = false;
-      completed++;
+      if (result.status === "saltato") skipped++; else completed++;
     } catch (error) {
       failures.push(`${box.dataset.title}: ${error.message}`);
+    } finally {
+      clearInterval(timer);
     }
+    await loadHistory();
   }
-  status.textContent = `Download completati: ${completed}/${selected.length}.`;
+  status.textContent = `Download terminati: ${completed} scaricati, ${skipped} saltati perché già presenti, ` +
+    `${failures.length} non riusciti (su ${selected.length}). Dettagli nella cronologia.`;
   errors.textContent = failures.join("\n");
   setBusy(false);
+  historySection.scrollIntoView({behavior: "smooth", block: "start"});
 });
+
+const historySection = document.querySelector("#history-section");
+const historyBody = document.querySelector("#history");
+const historySummary = document.querySelector("#history-summary");
+const historyError = document.querySelector("#history-error");
+const historyFilter = document.querySelector("#history-filter");
+const historyClear = document.querySelector("#history-clear");
+const statusLabels = {"scaricato": "Scaricato", "saltato": "Saltato", "non riuscito": "Non riuscito"};
+const dateFormat = new Intl.DateTimeFormat("it", {dateStyle: "short", timeStyle: "medium"});
+let historyEntries = [];
+
+function renderHistory() {
+  const filter = historyFilter.value;
+  const shown = historyEntries.filter(entry => !filter || entry.status === filter);
+  historyBody.replaceChildren(...shown.map(entry => {
+    const row = document.createElement("tr");
+    const date = new Date(entry.time);
+    cell(row, Number.isNaN(date.getTime()) ? entry.time : dateFormat.format(date));
+    const result = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = `badge badge-${String(entry.status).replace(/\s+/g, "-")}`;
+    badge.textContent = statusLabels[entry.status] || entry.status || "—";
+    result.appendChild(badge);
+    row.appendChild(result);
+    cell(row, entry.title || (entry.annSongId ? `ANN Song ID ${entry.annSongId}` : ""));
+    cell(row, entry.artist);
+    cell(row, entry.anime);
+    cell(row, [entry.file, entry.message].filter(Boolean).join(" — "));
+    return row;
+  }));
+  const counts = Object.fromEntries(Object.keys(statusLabels).map(key => [key, 0]));
+  for (const entry of historyEntries) if (entry.status in counts) counts[entry.status]++;
+  historySummary.textContent = historyEntries.length
+    ? `${counts["scaricato"]} scaricati, ${counts["saltato"]} saltati, ${counts["non riuscito"]} non riusciti`
+    : "Nessun download registrato.";
+}
+
+async function loadHistory() {
+  try {
+    historyEntries = (await post("/api/history", {})).entries;
+    historyError.textContent = "";
+    renderHistory();
+  } catch (error) {
+    historyError.textContent = `Impossibile caricare la cronologia: ${error.message}`;
+  }
+}
+
+historyFilter.addEventListener("change", renderHistory);
+document.querySelector("#history-refresh").addEventListener("click", loadHistory);
+historyClear.addEventListener("click", async () => {
+  if (busy) return;
+  if (!confirm("Svuotare la cronologia? I file scaricati restano nella cartella e i duplicati verranno comunque riconosciuti dal nome del file.")) return;
+  historyClear.disabled = true;
+  try {
+    await post("/api/history/clear", {});
+    await loadHistory();
+  } catch (error) {
+    historyError.textContent = `Impossibile svuotare la cronologia: ${error.message}`;
+  } finally {
+    historyClear.disabled = false;
+  }
+});
+loadHistory();

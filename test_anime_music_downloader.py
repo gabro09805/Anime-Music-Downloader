@@ -59,6 +59,29 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(app.filename_for_song({}, app.DEFAULT_TEMPLATE), "Artista sconosciuto - Senza titolo")
         self.assertLessEqual(len(app.safe_filename("音" * 180).encode("utf-8")), 200)
 
+    def test_column_names_and_language(self):
+        song = {"animeENName": "Attack on Titan", "animeJPName": "Shingeki no Kyojin",
+                "songName": "Song", "songArtist": "Artist", "songType": "Opening 1",
+                "songComposer": "Composer", "songArranger": "Arranger", "animeVintage": "Fall 2013",
+                "animeType": "TV", "songCategory": "Standard", "isDub": True,
+                "isRebroadcast": True, "annId": 42, "annSongId": 43, "amqSongId": 44,
+                "songDifficulty": 0, "songLength": 90, "audio": "file.mp3"}
+        values = ["7", "42", "43", "44", "Fall 2013", "2013", "TV", "Shingeki no Kyojin",
+                  "Dub_Rebroadcast", "Opening 1", "Standard", "Song", "Artist", "Composer",
+                  "Arranger", "0", "90", "Audio"]
+        for field, expected in zip(app.TEMPLATE_COLUMNS, values):
+            with self.subTest(field=field):
+                app.validate_options("mp3", "{" + field + "}")
+                self.assertEqual(app.filename_for_song(song, "{" + field + "}", "JP", 7), expected)
+        self.assertEqual(app.filename_for_song(song, "{anime} - {titolo} - {artista}", "JP"),
+                         "Shingeki no Kyojin - Song - Artist")
+        self.assertEqual(app.filename_for_song({"animeENName": "English"}, "{Anime}", "JP"), "English")
+        self.assertEqual(app.filename_for_song({}, "{Row Number}"), "Non disponibile")
+        with self.assertRaises(ValueError):
+            app.filename_for_song(song, "{Anime}", "IT")
+        with self.assertRaises(ValueError):
+            app.filename_for_song(song, "{Anime}", "JP", True)
+
     def test_invalid_options(self):
         for output_format, template in [
             ("wav", "{titolo}"), (None, "{titolo}"), ("mp3", ""), ("mp3", "{invalid}"),
@@ -104,16 +127,130 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(app.safe_filename("CON"), "_CON")
         self.assertEqual(app.safe_filename('a/b: c'), "a_b_ c")
 
-    def test_download_preserves_existing_file(self):
+    def test_download_skips_existing_file(self):
         song = {"audio": "file.mp3", "songArtist": "Artist", "songName": "Song"}
         with tempfile.TemporaryDirectory() as tmp:
             existing = Path(tmp) / "Artist - Song.mp3"
             existing.write_bytes(b"existing")
-            with patch.object(app, "copy_media", side_effect=lambda url, out: out.write(b"audio")):
-                result = app.download_song(song, tmp)
+            with patch.object(app, "copy_media") as copy:
+                with self.assertRaises(app.AlreadyDownloaded) as raised:
+                    app.download_song(song, tmp)
+            copy.assert_not_called()
+            self.assertEqual(raised.exception.path, existing)
             self.assertEqual(existing.read_bytes(), b"existing")
-            self.assertEqual(result.name, "Artist - Song (1).mp3")
-            self.assertEqual(result.read_bytes(), b"audio")
+            self.assertEqual(list(Path(tmp).iterdir()), [existing])
+
+    def test_final_file_appears_only_when_complete(self):
+        song = {"audio": "file.mp3", "songArtist": "Artist", "songName": "Song"}
+        with tempfile.TemporaryDirectory() as tmp:
+            def copy(url, output):
+                # Durante il download esiste solo il file parziale nascosto.
+                self.assertEqual([p.name for p in Path(tmp).iterdir()], [".Artist - Song.mp3.part"])
+                output.write(b"audio")
+
+            with patch.object(app, "copy_media", side_effect=copy):
+                result = app.download_song(song, tmp)
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["Artist - Song.mp3"])
+            self.assertEqual(app.strip_id3(result.read_bytes()), b"audio")
+
+    def test_mp3_gets_id3_tags_replacing_existing_ones(self):
+        song = {"audio": "file.mp3", "songArtist": "Artistà", "songName": "Canzone", "animeENName": "Show",
+                "animeJPName": "Shō", "songComposer": "Comp", "songArranger": "Arr",
+                "songType": "Opening 1", "animeVintage": "Spring 2020"}
+        old_tag = app.id3_tag({"title": "Vecchio titolo"})
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(app, "copy_media", side_effect=lambda url, out: out.write(old_tag + b"audio")):
+            data = app.download_song(song, tmp, language="JP").read_bytes()
+        self.assertTrue(data.startswith(b"ID3\x03"))
+        self.assertTrue(data.endswith(b"audio"))
+        self.assertEqual(data.count(b"ID3"), 1)
+        for frame, text in (("TIT2", "Canzone"), ("TPE1", "Artistà"), ("TALB", "Shō"), ("TCOM", "Comp"),
+                            ("TYER", "2020"), ("TCON", "Anime"),
+                            ("COMM", "Opening 1 - Spring 2020 - Arrangiamento: Arr")):
+            self.assertIn(frame.encode(), data)
+            self.assertIn(text.encode("utf-16-le"), data)
+        self.assertNotIn("Vecchio".encode("utf-16-le"), data)
+
+    def test_conversion_passes_metadata_to_ffmpeg(self):
+        song = {"HQ": "video.webm", "songArtist": "Artist", "songName": "Song\nName"}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(app.shutil, "which", return_value="ffmpeg"), \
+             patch.object(app, "copy_media", side_effect=lambda url, out: out.write(b"video")), \
+             patch.object(app.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            app.download_song(song, tmp)
+            args = run.call_args.args[0]
+            self.assertIn("title=Song Name", args)
+            self.assertIn("artist=Artist", args)
+            self.assertIn("-id3v2_version", args)
+            app.download_song(song, tmp, "aac")
+            self.assertIn("-write_id3v2", run.call_args.args[0])
+
+    def test_european_server_first_and_fallback(self):
+        self.assertEqual(app.media_url("a.mp3"), "https://eudist.animemusicquiz.com/a.mp3")
+        song = {"audio": "a.mp3", "songArtist": "Artist", "songName": "Song"}
+        calls = []
+
+        def copy(url, output):
+            calls.append(url)
+            output.write(b"partial")
+            if "eudist" in url:
+                raise RuntimeError("timeout")
+            output.write(b"!")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, "copy_media", side_effect=copy):
+            result = app.download_song(song, tmp)
+            # Il contenuto parziale del primo server viene scartato.
+            self.assertEqual(app.strip_id3(result.read_bytes()), b"partial!")
+        self.assertEqual(calls, ["https://eudist.animemusicquiz.com/a.mp3", "https://naedist.animemusicquiz.com/a.mp3"])
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(app, "copy_media", side_effect=RuntimeError("giù")):
+            with self.assertRaisesRegex(RuntimeError, "tutti i server.*eudist.*naedist.*nawdist"):
+                app.download_song(song, tmp)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_reserve_output_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "name.mp3").write_bytes(b"existing")
+            path, output = app.reserve_output(Path(tmp), "name", ".mp3")
+            output.close()
+            self.assertEqual(path.name, "name (1).mp3")
+
+    def test_history_skips_same_song_from_other_anime(self):
+        first = {"annSongId": 1, "amqSongId": 50, "audio": "a.mp3", "songName": "Song", "animeENName": "One"}
+        other_anime = {**first, "annSongId": 2, "animeENName": "Two"}
+        with tempfile.TemporaryDirectory() as tmp:
+            history = app.DownloadHistory(Path(tmp) / "history" / "history.json")
+            downloads = Path(tmp) / "downloads"
+            downloads.mkdir()
+            with patch.object(app, "copy_media", side_effect=lambda url, out: out.write(b"audio")) as copy:
+                done = app.download_with_history(history, first, downloads, "mp3", "{Anime} - {Song Name}")
+                skipped = app.download_with_history(history, other_anime, downloads, "mp3", "{Anime} - {Song Name}")
+                self.assertEqual(copy.call_count, 1)
+                self.assertEqual((done["status"], skipped["status"]), ("scaricato", "saltato"))
+                self.assertEqual(skipped["file"], "One - Song.mp3")
+                # Se il file è stato cancellato, la canzone può essere scaricata di nuovo.
+                (downloads / "One - Song.mp3").unlink()
+                again = app.download_with_history(history, other_anime, downloads, "mp3", "{Anime} - {Song Name}")
+                self.assertEqual(again["status"], "scaricato")
+            with patch.object(app, "copy_media", side_effect=RuntimeError("rete assente")):
+                with self.assertRaisesRegex(RuntimeError, "rete assente"):
+                    app.download_with_history(history, {"annSongId": 9, "audio": "b.mp3"}, downloads)
+            entries = history.entries()
+            self.assertEqual([e["status"] for e in entries], ["non riuscito", "scaricato", "saltato", "scaricato"])
+            self.assertIn("rete assente", entries[0]["message"])
+            history.clear()
+            self.assertEqual(history.entries(), [])
+
+    def test_damaged_history_is_kept_aside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.json"
+            path.write_text("{non json", encoding="utf-8")
+            history = app.DownloadHistory(path)
+            self.assertEqual(history.entries(), [])
+            self.assertEqual((Path(tmp) / "history.json.danneggiato").read_text(encoding="utf-8"), "{non json")
+            history.add({"annSongId": 1}, app.STATUS_FAILED, message="errore")
+            self.assertEqual(len(history.entries()), 1)
 
     def test_failed_download_removes_partial_output(self):
         with tempfile.TemporaryDirectory() as tmp:
