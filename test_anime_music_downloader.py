@@ -309,6 +309,96 @@ class DownloadTests(unittest.TestCase):
             for field in app.SEARCH_FIELDS.values():
                 self.assertEqual(body[field]["search"], "Naruto")
 
+    def test_ranked_time_error_is_explained(self):
+        from urllib.error import HTTPError
+        body = io.BytesIO(b'{"detail":"Song name/artist/composer text search is disabled during ranked time"}')
+        error = HTTPError(app.API_URL, 503, "Service Unavailable", {}, body)
+        with patch.object(app, "urlopen", side_effect=error):
+            with self.assertRaisesRegex(app.SearchDisabled, "partite classificate"):
+                app.search_songs("Gurenge", "Titolo")
+
+
+class DesktopHelperTests(unittest.TestCase):
+    """Funzioni della GUI desktop che non richiedono una finestra Tk."""
+
+    def setUp(self):
+        import anime_music_downloader
+        self.gui = anime_music_downloader
+
+    def test_columns_match_template_fields(self):
+        self.assertEqual([column.label for column in self.gui.COLUMNS], list(app.TEMPLATE_COLUMNS))
+        song = {"animeENName": "EN", "animeJPName": "JP", "isDub": True, "HQ": "v.webm"}
+        values = dict(zip(self.gui.COLUMN_KEYS, self.gui.column_values(song, 4, "JP")))
+        self.assertEqual((values["row"], values["anime"], values["broadcast"], values["source"]),
+                         ("5", "JP", "Dub", "Video"))
+        self.assertEqual(values["composer"], "—")
+
+    def test_links_and_credits(self):
+        song = {"annId": 1, "linked_ids": {"myanimelist": 2, "anilist": None}, "audio": "a.mp3", "HQ": "../x"}
+        self.assertEqual([label for label, _ in self.gui.list_links(song)], ["ANN", "MAL"])
+        self.assertEqual(self.gui.media_links(song), [("Audio", app.MEDIA_BASE + "a.mp3")])
+        person = {"names": ["A", "B"], "members": [{"names": ["C"]}], "groups": "bad"}
+        self.assertEqual(self.gui.credit_text(person), "A / B — Membri: C")
+
+    def test_periods(self):
+        years = [{"year": "2025", "seasons": [{"id": 9, "name": "All Seasons"}, {"id": 7, "name": "Spring"},
+                                              {"id": 8, "name": "Summer"}]}]
+        self.assertEqual(self.gui.default_period(years), "season:8")
+        self.assertEqual(self.gui.period_options(years, True)[:2], [("Anno 2025", "year:2025"),
+                                                                    ("Tutte le stagioni 2025", "season:9")])
+        self.assertEqual(self.gui.period_query("ranking", "year:2025", "2"),
+                         "/en/season?year=2025&view=ranking&category_id=2")
+        self.assertEqual(self.gui.period_query("season", "season:8"), "/en/season?season_id=8")
+        with self.assertRaises(ValueError):
+            self.gui.period_query("season", "")
+
+    def test_apply_candidates(self):
+        good = {"score": 0.9, "song": {"annSongId": 1, "audio": "a.mp3"}}
+        weak = {"score": 0.4, "song": {"annSongId": 2, "audio": "b.mp3"}}
+        state = {"candidates": None, "choice": None, "status": "attesa"}
+        self.gui.apply_candidates(state, [good, weak], 0.7)
+        self.assertEqual((state["choice"], state["status"]), (0, "trovata"))
+        self.gui.apply_candidates(state, [weak], 0.7)
+        self.assertEqual((state["choice"], state["status"]), (None, "verificare"))
+        saved = {"candidate": {"score": None, "song": {"annSongId": 3, "audio": "c.mp3"}}}
+        self.gui.apply_candidates(state, [good], 0.7, saved)
+        self.assertEqual((state["choice"], state["status"], len(state["candidates"])), (0, "salvata", 2))
+        self.gui.apply_candidates(state, [good], 0.7, {"none": True})
+        self.assertEqual((state["choice"], state["status"]), (None, "esclusa"))
+
+    def test_settings_and_choices_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "impostazioni.json"
+            path.write_text("{rotto", encoding="utf-8")
+            settings = self.gui.Settings(path)
+            self.assertEqual(settings.options(), ("mp3", app.DEFAULT_TEMPLATE, "EN"))
+            settings.update(format="aac", template="{invalid}", language="JP",
+                            column_order=["title", "x", "title"], columns=["title", "x"])
+            settings = self.gui.Settings(path)
+            self.assertEqual(settings.options(), ("mp3", app.DEFAULT_TEMPLATE, "JP"))
+            order, visible = settings.columns()
+            self.assertEqual((order[0], len(order), visible), ("title", len(self.gui.COLUMNS), {"title"}))
+
+            choices_path = Path(tmp) / "scelte.json"
+            store = self.gui.ChoiceStore(choices_path)
+            with patch.object(self.gui, "MAX_SAVED_CHOICES", 2):
+                for song_id in (1, 2, 3):
+                    store.set(song_id, {"score": None, "song": {"annSongId": song_id * 10}})
+            store.set(4, None)
+            reloaded = self.gui.ChoiceStore(choices_path)
+            self.assertEqual(sorted(reloaded.items), [2, 3, 4])
+            self.assertEqual(reloaded.get(4), {"none": True})
+
+    def test_manual_payload_is_valid_advanced_search(self):
+        with self.assertRaises(ValueError):
+            self.gui.manual_payload(" ", "", "", True)
+        payload = self.gui.manual_payload("Gurenge", "", "LiSA", True)
+        with patch.object(app, "post_api", return_value=[]) as post:
+            app.advanced_search(payload)
+        body = post.call_args.args[1]
+        self.assertEqual(body["song_name_search_filter"]["search"], "Gurenge")
+        self.assertNotIn("anime_search_filter", body)
+
 
 if __name__ == "__main__":
     unittest.main()

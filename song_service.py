@@ -46,6 +46,10 @@ HISTORY_LIMIT = 2000
 STATUS_DOWNLOADED, STATUS_SKIPPED, STATUS_FAILED = "scaricato", "saltato", "non riuscito"
 
 
+class SearchDisabled(RuntimeError):
+    """AnisongDB ha disattivato la ricerca per titolo, artista e compositore (partite classificate di AMQ)."""
+
+
 class AlreadyDownloaded(Exception):
     """La traccia è già presente: il download viene saltato, non è un errore."""
 
@@ -170,6 +174,12 @@ def post_api(url, body):
             data = json.load(response)
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
+        if "ranked time" in detail:
+            raise SearchDisabled("AnisongDB disattiva la ricerca per titolo, artista e compositore durante le partite "
+                               "classificate (ranked) di AMQ: riprova più tardi oppure cerca per anime.") from exc
+        if exc.code in (502, 503, 504, 429):
+            raise RuntimeError(f"AnisongDB è temporaneamente non disponibile o sta limitando le richieste "
+                               f"(HTTP {exc.code}): riprova tra poco.") from exc
         raise RuntimeError(f"Errore API HTTP {exc.code}: {detail[:500]}") from exc
     except (URLError, TimeoutError, OSError) as exc:
         raise RuntimeError(f"Impossibile contattare AnisongDB: {exc}") from exc

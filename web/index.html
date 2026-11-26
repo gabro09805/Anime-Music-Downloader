@@ -6,14 +6,20 @@
   <title>Anime Music Downloader</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
+  <script src="/anison.js" defer></script>
 </head>
 <body>
   <main>
     <header>
-      <p class="eyebrow">ANISONGDB</p>
+      <p class="eyebrow">ANISONGDB · ANISON.ONLINE</p>
       <h1>Anime Music Downloader</h1>
       <p>Cerca sigle e tracce anime e salvale nella cartella configurata.</p>
     </header>
+    <nav class="tabs" role="tablist" aria-label="Interfaccia di ricerca">
+      <button type="button" role="tab" id="tab-anisongdb" aria-controls="panel-anisongdb" aria-selected="true">AnisongDB</button>
+      <button type="button" role="tab" id="tab-anison" aria-controls="panel-anison" aria-selected="false" tabindex="-1">anison.online</button>
+    </nav>
+    <div id="panel-anisongdb" role="tabpanel" aria-labelledby="tab-anisongdb">
     <form id="search-form" class="search">
       <label class="query">Cerca
         <input id="query" type="search" placeholder="Titolo, anime o artista..." maxlength="500">
@@ -27,6 +33,7 @@
       <button id="search-button" type="submit">Cerca</button>
       <button id="advanced-button" type="button" aria-expanded="false">Ricerca avanzata</button>
       <button id="options-button" type="button">Opzioni</button>
+      <button class="history-button" type="button">Cronologia</button>
     </form>
     <section id="advanced" hidden aria-labelledby="advanced-title">
       <h2 id="advanced-title">Ricerca avanzata</h2>
@@ -46,6 +53,115 @@
         <label>Difficulty <input id="difficulty-range" placeholder="0 - 100"></label>
       </div>
     </section>
+    <section aria-labelledby="results-title">
+      <div class="section-header">
+        <div><h2 id="results-title">Risultati</h2><p id="count">Nessuna ricerca effettuata</p></div>
+        <div class="result-actions">
+          <button id="columns-button" type="button">Colonne</button>
+          <button id="download" type="button" disabled>Scarica selezionati</button>
+        </div>
+      </div>
+      <p id="status" role="status" aria-live="polite">Inserisci un termine per iniziare.</p>
+      <div class="table-wrap results-wrap">
+        <table id="results-table">
+          <thead><tr id="result-header">
+            <th><input type="checkbox" id="select-all" aria-label="Seleziona tutte le tracce disponibili"></th>
+          </tr></thead>
+          <tbody id="results"></tbody>
+        </table>
+      </div>
+      <div id="errors" role="alert"></div>
+    </section>
+    </div>
+    <div id="panel-anison" role="tabpanel" aria-labelledby="tab-anison" hidden>
+      <form id="anison-form" class="search">
+        <label>Fonte
+          <select id="anison-source">
+            <option value="ranking">Classifica brani</option>
+            <option value="season">Stagione (lista anime)</option>
+            <option value="song">Cerca brano</option>
+            <option value="anime">Cerca anime</option>
+            <option value="home">Novità (pagina principale)</option>
+            <option value="url">Link di anison.online</option>
+          </select>
+        </label>
+        <label class="query" id="anison-query-label"><span id="anison-query-text">Cerca</span>
+          <input id="anison-query" type="search" placeholder="Titolo del brano..." maxlength="2000">
+        </label>
+        <label class="query" id="anison-season-label" hidden><span id="anison-season-text">Periodo</span>
+          <select id="anison-season"><option value="">Caricamento...</option></select>
+        </label>
+        <label id="anison-category-label" hidden>Categoria artista
+          <select id="anison-category">
+            <option value="">Tutte</option>
+            <option value="2">Cantanti donne</option>
+            <option value="1">Cantanti uomini</option>
+            <option value="4">Gruppi femminili</option>
+            <option value="3">Gruppi maschili</option>
+            <option value="9">Gruppi misti</option>
+            <option value="5">Collaborazioni</option>
+            <option value="7">Personaggi anime</option>
+            <option value="6">Gruppi di personaggi anime/giochi</option>
+            <option value="8">Compositori/creatori</option>
+          </select>
+        </label>
+        <button id="anison-search-button" type="submit">Cerca</button>
+        <button id="anison-options-button" type="button">Opzioni</button>
+        <button class="history-button" type="button">Cronologia</button>
+      </form>
+      <section aria-labelledby="anison-results-title">
+        <div class="section-header">
+          <div><h2 id="anison-results-title">Brani da anison.online</h2><p id="anison-count" class="count">Nessuna ricerca effettuata</p></div>
+          <div class="result-actions">
+            <label class="inline">Primi <input id="anison-top" type="number" min="1" max="999" value="10" aria-label="Numero di brani da selezionare dall'inizio"></label>
+            <button id="anison-select-top" type="button" disabled>Seleziona</button>
+            <button id="anison-match" type="button" disabled>Trova su AnisongDB</button>
+            <button id="anison-download" type="button" disabled>Scarica selezionati</button>
+          </div>
+        </div>
+        <p id="anison-status" class="status" role="status" aria-live="polite">Cerca i brani su anison.online: per ognuno viene proposta la traccia più simile di AnisongDB, da cui avviene il download.</p>
+        <div class="table-wrap results-wrap">
+          <table id="anison-table" class="results-table">
+            <colgroup>
+              <col class="col-check"><col class="col-number"><col class="col-match">
+              <col><col><col><col class="col-type"><col class="col-play">
+            </colgroup>
+            <thead><tr>
+              <th><input type="checkbox" id="anison-select-all" aria-label="Seleziona tutti i brani"></th>
+              <th>#</th><th>Traccia AnisongDB</th><th>Titolo</th><th>Anime</th><th>Artista</th><th>Tipo</th><th>Ascolta</th>
+            </tr></thead>
+            <tbody id="anison-results"></tbody>
+          </table>
+        </div>
+        <button id="anison-more" type="button" class="more" hidden>Carica altri risultati</button>
+        <div id="anison-errors" class="errors" role="alert"></div>
+      </section>
+    </div>
+    <dialog id="history-dialog" aria-labelledby="history-title">
+      <div class="section-header">
+        <div><h2 id="history-title">Cronologia download</h2><p id="history-summary">Caricamento...</p></div>
+        <div class="result-actions">
+          <label class="inline">Mostra
+            <select id="history-filter">
+              <option value="">Tutti</option>
+              <option value="scaricato">Scaricati</option>
+              <option value="saltato">Saltati (duplicati)</option>
+              <option value="non riuscito">Non riusciti</option>
+            </select>
+          </label>
+          <button id="history-refresh" type="button">Aggiorna</button>
+          <button id="history-clear" type="button">Svuota cronologia</button>
+          <button id="history-close" type="button">Chiudi</button>
+        </div>
+      </div>
+      <p id="history-error" role="alert"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Data</th><th>Esito</th><th>Titolo</th><th>Artista</th><th>Anime</th><th>File / Dettagli</th></tr></thead>
+          <tbody id="history"></tbody>
+        </table>
+      </div>
+    </dialog>
     <dialog id="options-dialog" aria-labelledby="options-title">
       <form id="options-form">
         <h2 id="options-title">Opzioni di output</h2>
@@ -71,55 +187,32 @@
         </div>
       </form>
     </dialog>
-    <section aria-labelledby="results-title">
-      <div class="section-header">
-        <div><h2 id="results-title">Risultati</h2><p id="count">Nessuna ricerca effettuata</p></div>
-        <div class="result-actions">
-          <button id="columns-button" type="button">Colonne</button>
-          <button id="download" type="button" disabled>Scarica selezionati</button>
-        </div>
-      </div>
-      <p id="status" role="status" aria-live="polite">Inserisci un termine per iniziare.</p>
-      <div class="table-wrap results-wrap">
-        <table id="results-table">
-          <thead><tr id="result-header">
-            <th><input type="checkbox" id="select-all" aria-label="Seleziona tutte le tracce disponibili"></th>
-          </tr></thead>
-          <tbody id="results"></tbody>
-        </table>
-      </div>
-      <div id="errors" role="alert"></div>
-    </section>
-    <section id="history-section" aria-labelledby="history-title">
-      <div class="section-header">
-        <div><h2 id="history-title">Cronologia download</h2><p id="history-summary">Caricamento...</p></div>
-        <div class="result-actions">
-          <label class="inline">Mostra
-            <select id="history-filter">
-              <option value="">Tutti</option>
-              <option value="scaricato">Scaricati</option>
-              <option value="saltato">Saltati (duplicati)</option>
-              <option value="non riuscito">Non riusciti</option>
-            </select>
-          </label>
-          <button id="history-refresh" type="button">Aggiorna</button>
-          <button id="history-clear" type="button">Svuota cronologia</button>
-        </div>
-      </div>
-      <p id="history-error" role="alert"></p>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Data</th><th>Esito</th><th>Titolo</th><th>Artista</th><th>Anime</th><th>File / Dettagli</th></tr></thead>
-          <tbody id="history"></tbody>
-        </table>
-      </div>
-    </section>
     <dialog id="columns-dialog" aria-labelledby="columns-title">
       <h2 id="columns-title">Colonne visibili</h2>
       <p>Usa le frecce per riordinare le colonne; la casella di selezione delle tracce resta sempre all'inizio.</p>
       <p id="column-order-error" role="alert"></p>
       <div id="column-options" class="column-options"></div>
       <div class="dialog-actions"><button type="button" id="close-columns">Chiudi</button></div>
+    </dialog>
+    <dialog id="manual-dialog" aria-labelledby="manual-title">
+      <div class="section-header"><h2 id="manual-title">Cerca la traccia su AnisongDB</h2><button type="button" id="manual-close">Chiudi</button></div>
+      <p id="manual-song" class="count"></p>
+      <form id="manual-form" class="manual-form">
+        <label>Titolo <input id="manual-song-title" type="search" maxlength="500"></label>
+        <label>Anime <input id="manual-anime" type="search" maxlength="500"></label>
+        <label>Artista <input id="manual-artist" type="search" maxlength="500"></label>
+        <button type="submit" id="manual-search">Cerca</button>
+      </form>
+      <label class="inline manual-and"><input type="checkbox" id="manual-and" checked> Devono corrispondere tutti i campi compilati (altrimenti basta uno)</label>
+      <p class="count">Usa una o più voci e svuota quelle che non servono; basta una parte del nome. Durante le partite classificate di AMQ, AnisongDB permette solo la ricerca per anime.</p>
+      <p id="manual-status" class="status" role="status" aria-live="polite"></p>
+      <p id="manual-error" class="errors" role="alert"></p>
+      <div class="table-wrap manual-wrap">
+        <table class="manual-table">
+          <thead><tr><th>Scelta</th><th>Titolo</th><th>Artista</th><th>Anime</th><th>Tipo</th><th>Season</th><th>Ascolta</th></tr></thead>
+          <tbody id="manual-results"></tbody>
+        </table>
+      </div>
     </dialog>
     <dialog id="info-dialog" aria-labelledby="info-title">
       <div class="section-header"><h2 id="info-title">Dettagli traccia</h2><button type="button" id="close-info">Chiudi</button></div>

@@ -6,18 +6,21 @@ from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from song_service import (DEFAULT_TEMPLATE, STATUS_FAILED, DownloadHistory, advanced_search, anime_year,
-                          download_with_history, get_song, search_songs, validate_options)
+from anison_service import MATCH_THRESHOLD, list_source, match_song, seasons
+from song_service import (DEFAULT_TEMPLATE, STATUS_FAILED, DownloadHistory, SearchDisabled, advanced_search,
+                          anime_year, download_with_history, get_song, search_songs, validate_options)
 
 
 ROOT = Path(__file__).resolve().parent
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/downloads"))
 HISTORY = DownloadHistory(os.environ.get("HISTORY_FILE") or DOWNLOAD_DIR / ".cronologia-download.json")
-API_PATHS = ("/api/search", "/api/download", "/api/options/validate", "/api/history", "/api/history/clear")
+API_PATHS = ("/api/search", "/api/download", "/api/options/validate", "/api/history", "/api/history/clear",
+             "/api/anison/list", "/api/anison/seasons", "/api/anison/match")
 HISTORY_FIELDS = ("time", "status", "annSongId", "title", "artist", "anime", "file", "message")
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/anison.js": ("anison.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 MAX_REQUEST_SIZE = 16384
@@ -26,6 +29,17 @@ PRIVATE_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172
 ALLOWED_HOSTS = frozenset(
     name.strip().lower().rstrip(".") for name in os.environ.get("ALLOWED_HOSTS", "").split(",") if name.strip()
 )
+
+
+def song_summary(song):
+    """Traccia di AnisongDB nel formato usato dalle tabelle dell'interfaccia web."""
+    return {"id": song.get("annSongId"), "anime": song.get("animeENName") or song.get("animeJPName") or "",
+            "season": song.get("animeVintage") if isinstance(song.get("animeVintage"), str) else "",
+            "year": anime_year(song),
+            "type": song.get("songType") or "", "title": song.get("songName") or "",
+            "artist": song.get("songArtist") or "",
+            "source": "Audio" if song.get("audio") else "Video" if song.get("HQ") or song.get("MQ") else "",
+            "details": song}
 
 
 def same_origin(origin, host):
@@ -114,16 +128,16 @@ class Handler(BaseHTTPRequestHandler):
                     if not isinstance(query, str) or not isinstance(category, str):
                         raise ValueError("Inserisci un termine e una categoria di ricerca validi.")
                     songs = search_songs(query, category)
-                self.send_json(200, {"songs": [
-                    {"id": song.get("annSongId"), "anime": song.get("animeENName") or song.get("animeJPName") or "",
-                     "season": song.get("animeVintage") if isinstance(song.get("animeVintage"), str) else "",
-                     "year": anime_year(song),
-                     "type": song.get("songType") or "", "title": song.get("songName") or "",
-                     "artist": song.get("songArtist") or "",
-                     "source": "Audio" if song.get("audio") else "Video" if song.get("HQ") or song.get("MQ") else "",
-                     "details": song}
-                    for song in songs
-                ]})
+                self.send_json(200, {"songs": [song_summary(song) for song in songs]})
+            elif self.path == "/api/anison/list":
+                self.send_json(200, list_source(body.get("source"), body.get("query", "")))
+            elif self.path == "/api/anison/seasons":
+                self.send_json(200, {"years": seasons()})
+            elif self.path == "/api/anison/match":
+                matches = match_song(*(body.get(key, "") for key in ("title", "artist", "anime", "type")))
+                self.send_json(200, {"candidates": [{**song_summary(song), "score": score}
+                                                    for score, song in matches],
+                                     "threshold": MATCH_THRESHOLD})
             elif self.path == "/api/history":
                 self.send_json(200, {"entries": [{field: entry.get(field) for field in HISTORY_FIELDS}
                                                  for entry in HISTORY.entries()]})
@@ -137,6 +151,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.download(body)
         except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             self.send_json(400, {"error": str(exc)})
+        except SearchDisabled as exc:
+            # Situazione temporanea e prevista: l'interfaccia la riconosce dal codice e la mostra a parte.
+            self.send_json(503, {"error": str(exc), "code": "ricerca_disattivata"})
         except (RuntimeError, OSError) as exc:
             logging.exception("Operazione non riuscita")
             self.send_json(502, {"error": str(exc)})

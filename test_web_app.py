@@ -52,6 +52,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"Anime Music Downloader", data)
         self.assertEqual(self.request("GET", "/app.js")[0], 200)
+        self.assertEqual(self.request("GET", "/anison.js")[0], 200)
         self.assertEqual(self.request("GET", "/style.css")[0], 200)
         self.assertEqual(self.request("GET", "/web_app.py")[0], 404)
 
@@ -205,6 +206,40 @@ class WebTests(unittest.TestCase):
             status, data = self.post("/api/search", {"query": "abc", "category": "Anime"})
         self.assertEqual(status, 502)
         self.assertIn("servizio non disponibile", json.loads(data)["error"])
+
+    def test_anison_list_seasons_and_errors(self):
+        listing = {"url": "https://anison.online/en/", "next": None, "songs": [{"id": 1, "title": "Gurenge"}]}
+        with patch.object(web_app, "list_source", return_value=listing) as list_source:
+            status, data = self.post("/api/anison/list", {"source": "song", "query": "gurenge"})
+        self.assertEqual((status, json.loads(data)), (200, listing))
+        list_source.assert_called_once_with("song", "gurenge")
+        with patch.object(web_app, "list_source", side_effect=ValueError("link non valido")):
+            self.assertEqual(self.post("/api/anison/list", {"source": "url", "query": "x"})[0], 400)
+        with patch.object(web_app, "list_source", side_effect=RuntimeError("sito non raggiungibile")):
+            self.assertEqual(self.post("/api/anison/list", {"source": "home"})[0], 502)
+        years = [{"year": "2026", "seasons": [{"id": 118, "name": "Autumn"}]}]
+        with patch.object(web_app, "seasons", return_value=years):
+            status, data = self.post("/api/anison/seasons", {})
+        self.assertEqual((status, json.loads(data)), (200, {"years": years}))
+        # Anche i nuovi endpoint rifiutano le richieste da altre origini.
+        self.assertEqual(self.post("/api/anison/list", {"source": "home"}, origin="http://evil.example")[0], 403)
+
+    def test_anison_match_returns_ranked_candidates(self):
+        song = {"annSongId": 7, "songName": "Gurenge", "songArtist": "LiSA", "animeENName": "Demon Slayer",
+                "songType": "Opening 1", "audio": "a.mp3"}
+        with patch.object(web_app, "match_song", return_value=[(0.98, song)]) as match:
+            status, data = self.post("/api/anison/match", {"title": "Gurenge", "artist": "LiSA",
+                                                           "anime": "Demon Slayer", "type": "Opening"})
+        self.assertEqual(status, 200)
+        result = json.loads(data)
+        self.assertEqual(result["threshold"], web_app.MATCH_THRESHOLD)
+        self.assertEqual(result["candidates"], [{**web_app.song_summary(song), "score": 0.98}])
+        match.assert_called_once_with("Gurenge", "LiSA", "Demon Slayer", "Opening")
+        with patch.object(web_app, "match_song", side_effect=song_service.SearchDisabled("disattivata")):
+            status, data = self.post("/api/anison/match", {"title": "Gurenge"})
+        self.assertEqual((status, json.loads(data)), (503, {"error": "disattivata", "code": "ricerca_disattivata"}))
+        with patch.object(web_app, "match_song", side_effect=ValueError("titolo mancante")):
+            self.assertEqual(self.post("/api/anison/match", {"title": ""})[0], 400)
 
 
 if __name__ == "__main__":

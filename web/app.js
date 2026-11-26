@@ -22,6 +22,8 @@ const cancelOptions = document.querySelector("#cancel-options");
 const storageKey = "animeMusicOutputOptions";
 let options = {format: "mp3", template: "{Artist} - {Song Name}", language: "EN"};
 let busy = false;
+// Funzioni chiamate a ogni cambio di stato occupato (usate anche dalla scheda anison.online).
+const busyListeners = [];
 let sortColumn = null;
 let sortAscending = true;
 
@@ -413,13 +415,14 @@ try {
   errors.textContent = `Impossibile leggere le opzioni salvate; vengono usate quelle predefinite: ${error.message}`;
 }
 
-optionsButton.addEventListener("click", () => {
+function openOptions() {
   outputFormat.value = options.format;
   filenameTemplate.value = options.template;
   animeLanguage.value = options.language;
   optionsError.textContent = "";
   optionsDialog.showModal();
-});
+}
+optionsButton.addEventListener("click", openOptions);
 
 cancelOptions.addEventListener("click", () => optionsDialog.close());
 optionsDialog.addEventListener("cancel", event => {
@@ -491,6 +494,7 @@ function setBusy(value) {
   optionsButton.disabled = value;
   selectAll.disabled = value;
   document.querySelector("#history-clear").disabled = value;
+  busyListeners.forEach(listener => listener(value));
   results.querySelectorAll('input[type="checkbox"]').forEach(box => {
     box.disabled = value || box.dataset.available !== "true";
   });
@@ -504,7 +508,11 @@ async function post(path, body) {
     body: JSON.stringify(body)
   });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || `Errore HTTP ${response.status}`);
+  if (!response.ok) {
+    const error = new Error(data.error || `Errore HTTP ${response.status}`);
+    error.code = data.code;
+    throw error;
+  }
   return data;
 }
 
@@ -574,10 +582,9 @@ downloadButton.addEventListener("click", async () => {
     `${failures.length} non riusciti (su ${selected.length}). Dettagli nella cronologia.`;
   errors.textContent = failures.join("\n");
   setBusy(false);
-  historySection.scrollIntoView({behavior: "smooth", block: "start"});
 });
 
-const historySection = document.querySelector("#history-section");
+const historyDialog = document.querySelector("#history-dialog");
 const historyBody = document.querySelector("#history");
 const historySummary = document.querySelector("#history-summary");
 const historyError = document.querySelector("#history-error");
@@ -623,6 +630,13 @@ async function loadHistory() {
   }
 }
 
+function openHistory() {
+  loadHistory();
+  historyDialog.showModal();
+}
+
+for (const button of document.querySelectorAll(".history-button")) button.addEventListener("click", openHistory);
+document.querySelector("#history-close").addEventListener("click", () => historyDialog.close());
 historyFilter.addEventListener("change", renderHistory);
 document.querySelector("#history-refresh").addEventListener("click", loadHistory);
 historyClear.addEventListener("click", async () => {

@@ -1,11 +1,13 @@
 :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101320; color: #edf0f9; }
 * { box-sizing: border-box; }
+/* Regole come label { display: grid } annullerebbero l'attributo hidden: deve sempre nascondere. */
+[hidden] { display: none !important; }
 body { margin: 0; }
 main { width: 100%; padding: 48px 24px; }
 header { margin-bottom: 30px; }
 .eyebrow { color: #a99bff; letter-spacing: .18em; font-weight: 700; font-size: .75rem; }
 h1 { margin: 8px 0; font-size: clamp(1.8rem, 5vw, 2.8rem); }
-header p, footer, #count { color: #aeb8cc; }
+header p, footer, #count, .count { color: #aeb8cc; }
 .search, section { background: #1a2030; border: 1px solid #303a50; border-radius: 12px; padding: 20px; }
 .search { display: flex; align-items: end; gap: 12px; }
 label { display: grid; gap: 7px; color: #c9d1e2; font-size: .9rem; }
@@ -17,9 +19,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 section { margin-top: 20px; }
 .section-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 h2 { font-size: 1.25rem; margin: 0; }
-#count { margin: 5px 0; font-size: .9rem; }
-#status { color: #cdd6e6; }
-#errors { color: #ff9a9a; white-space: pre-wrap; overflow-wrap: anywhere; }
+#count, .count { margin: 5px 0; font-size: .9rem; }
+#status, .status { color: #cdd6e6; }
+#errors, .errors { color: #ff9a9a; white-space: pre-wrap; overflow-wrap: anywhere; }
 dialog { max-width: min(580px, 95vw); border: 1px solid #46536b; border-radius: 12px; background: #1a2030; color: #edf0f9; padding: 24px; }
 dialog::backdrop { background: rgba(0, 0, 0, .7); }
 dialog label { margin-top: 16px; }
@@ -58,9 +60,9 @@ th, td { padding: 12px 9px; border-bottom: 1px solid #303a50; }
 /* Risultati: le colonne mantengono la loro larghezza; se non entrano compare la barra orizzontale.
    L'altezza è limitata così la barra resta visibile senza scorrere fino in fondo alla pagina. */
 .results-wrap { overflow: auto; max-height: 70vh; }
-#results-table { width: max-content; min-width: 100%; }
-#results-table th, #results-table td { white-space: nowrap; }
-#results-table thead th { position: sticky; top: 0; z-index: 1; background: #1a2030; }
+#results-table, .results-table { width: max-content; min-width: 100%; }
+#results-table th, #results-table td, .results-table th, .results-table td { white-space: nowrap; }
+#results-table thead th, .results-table thead th { position: sticky; top: 0; z-index: 1; background: #1a2030; }
 th { color: #aeb8cc; font-size: .83rem; }
 .sort { background: transparent; color: inherit; padding: 0; white-space: nowrap; text-align: left; }
 .sort:hover:not(:disabled) { background: transparent; color: #fff; }
@@ -72,6 +74,8 @@ footer { margin-top: 24px; font-size: .85rem; }
 .result-actions { align-items: end; }
 label.inline { display: flex; align-items: center; gap: 8px; }
 label.inline select { width: auto; padding: 9px; }
+label.inline input[type="number"] { width: 70px; background: #101522; color: #fff; border: 1px solid #46536b; border-radius: 7px; padding: 9px; font: inherit; }
+#history-dialog { width: min(1100px, calc(100vw - 48px)); max-width: none; max-height: calc(100dvh - 48px); overflow-y: auto; }
 #history-summary { color: #aeb8cc; margin: 5px 0; font-size: .9rem; }
 #history-error { color: #ff9a9a; }
 #history td:last-child { overflow-wrap: anywhere; }
@@ -79,6 +83,42 @@ label.inline select { width: auto; padding: 9px; }
 .badge-scaricato { background: #1f4d36; color: #9df0c0; }
 .badge-saltato { background: #4d4220; color: #f5d98c; }
 .badge-non-riuscito { background: #5a2430; color: #ffb3bd; }
+.tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid #303a50; }
+.tabs [role="tab"] { background: transparent; color: #aeb8cc; border-radius: 7px 7px 0 0; border-bottom: 3px solid transparent; }
+.tabs [role="tab"]:hover:not(:disabled) { background: #1a2030; color: #fff; }
+.tabs [role="tab"][aria-selected="true"] { color: #fff; background: #1a2030; border-bottom-color: #8873ef; }
+.link-button { background: transparent; color: #c5b9ff; padding: 0; font-weight: inherit; text-align: left; text-decoration: underline; }
+.link-button:hover:not(:disabled) { background: transparent; color: #fff; }
+.external { margin-left: 6px; color: #c5b9ff; text-decoration: none; }
+/* Tabella anison.online: occupa tutta la larghezza e ogni colonna tronca il testo solo al proprio bordo.
+   Titolo, anime e artista si dividono lo spazio lasciato dalle colonne a larghezza fissa. */
+#anison-table { width: 100%; min-width: 1050px; table-layout: fixed; }
+#anison-table .col-check { width: 44px; }
+#anison-table .col-number { width: 52px; }
+#anison-table .col-match { width: 36%; }
+#anison-table .col-type { width: 92px; }
+#anison-table .col-play { width: 82px; }
+#anison-table td { overflow: hidden; text-overflow: ellipsis; }
+.match-cell { display: flex; align-items: center; gap: 8px; }
+.match-cell select { flex: 1; min-width: 0; width: auto; padding: 6px; }
+.match-spacer { flex: 1; }
+.clip { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.clip + .external { margin-left: 0; }
+td > .clip:has(+ .external) { max-width: calc(100% - 22px); margin-right: 6px; }
+.badge-trovata { background: #1f4d36; color: #9df0c0; }
+.badge-verificare { background: #4d4220; color: #f5d98c; }
+.badge-nessuna { background: #5a2430; color: #ffb3bd; }
+.badge-attesa { background: #2a3348; color: #c9d1e2; }
+.badge-disattivata { background: #17405a; color: #8fd8ff; box-shadow: inset 0 0 0 1px #2f86b8; cursor: help; }
+.more { margin-top: 12px; }
+#manual-dialog { width: min(1100px, calc(100vw - 48px)); max-width: none; max-height: calc(100dvh - 48px); overflow-y: auto; }
+.manual-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
+.manual-form label { flex: 1 1 200px; margin-top: 12px; }
+#manual-dialog label.manual-and { margin-top: 12px; }
+.manual-wrap { max-height: 50vh; overflow: auto; }
+.manual-table { min-width: 760px; }
+.manual-table td { overflow-wrap: anywhere; }
+.manual-table tr.current td { background: #24304a; }
 @media (max-width: 600px) {
   main { padding: 24px 12px; }
   .search { flex-wrap: wrap; }

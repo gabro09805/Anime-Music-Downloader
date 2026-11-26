@@ -1,6 +1,6 @@
 # Anime Music Downloader
 
-Cerca nel catalogo di [AnisongDB](https://anisongdb.com/) e scarica le tracce tramite browser o con la GUI desktop.
+Cerca nel catalogo di [AnisongDB](https://anisongdb.com/) e scarica le tracce tramite browser o con la GUI desktop. Sia nella versione web sia nella GUI desktop puoi anche partire dagli elenchi di [anison.online](https://anison.online/en/) (stagioni, classifiche, anime, artisti) e scaricare le tracce corrispondenti da AnisongDB.
 
 ## Avvio con Docker
 
@@ -64,7 +64,7 @@ L'app non ha autenticazione: senza Access List chiunque conosca l'indirizzo può
 
 1. Cerca per anime, titolo, artista, compositore o in tutti i campi.
 2. Seleziona una o più tracce, oppure usa la casella nell'intestazione per selezionarle tutte.
-3. Premi **Scarica selezionati**. Al termine compaiono il riepilogo (scaricati, saltati, non riusciti) e la sezione **Cronologia download**.
+3. Premi **Scarica selezionati**. Al termine compare il riepilogo (scaricati, saltati, non riusciti); i dettagli sono nella **Cronologia**, che si apre con il pulsante accanto a **Opzioni**.
 
 La colonna **Season** mostra stagione e anno indicati da AnisongDB, mentre **Anno** mostra solo l'anno; se il dato non è disponibile, compare un trattino. Clicca sull'intestazione di una colonna per ordinare i risultati e clicca nuovamente per invertire l'ordine. L'ordinamento di **Season** è alfabetico; per l'ordine cronologico per anno usa **Anno**. I dati mancanti vengono mostrati in fondo.
 
@@ -72,31 +72,61 @@ Nella versione web, **Colonne** permette di scegliere i campi visibili e riordin
 
 **Ricerca avanzata** permette di combinare anime, titolo, artista e compositore con corrispondenza parziale o esatta e distinzione maiuscole, AND/OR, duplicati e filtri per tipo di sigla, trasmissione, performance, tipo anime, stagione e difficoltà. Inserisci un termine in almeno uno dei campi avanzati; ciascun gruppo di filtri deve avere almeno un valore selezionato. I risultati e le informazioni dipendono dai dati disponibili su AnisongDB.
 
+### Scheda anison.online
+
+La barra in alto della versione web passa dalla scheda **AnisongDB** (la ricerca descritta sopra) alla scheda **anison.online**, che usa gli elenchi del sito anison.online per trovare i brani. La scheda scelta viene ricordata dal browser. Come **Fonte** puoi scegliere:
+
+- **Classifica brani** (predefinita): la classifica per visualizzazioni YouTube di un anno (*Classifiche annuali*) o di una stagione, eventualmente filtrata per **Categoria artista** (cantanti donne, gruppi, personaggi anime...). I brani compaiono nell'ordine della classifica e il numero nella colonna **#** è la posizione, usabile nel nome del file con `{Row Number}`;
+- **Stagione (lista anime)**: tutti i brani degli anime di una stagione (anche *Tutte le stagioni* e *Film*);
+- **Cerca brano** o **Cerca anime**: la ricerca di anison.online per titolo del brano o dell'anime;
+- **Novità (pagina principale)**: i brani in evidenza nella home del sito;
+- **Link di anison.online**: incolla l'indirizzo di una pagina del sito (home, ricerca, stagione, classifica, anime o artista).
+
+Per scaricare la parte alta di una classifica indica il numero in **Primi** e premi **Seleziona**: vengono selezionati i primi brani dell'elenco. Clicca sul nome di un anime per elencare tutti i suoi brani (la ricerca anime ne mostra solo alcuni), sulla freccia ↗ per aprire il brano su anison.online e su **Carica altri risultati** quando la ricerca ha più pagine.
+
+anison.online non ospita file audio: per ogni brano selezionato **Trova su AnisongDB** cerca la traccia più simile per titolo, artista, anime e tipo di sigla, con tolleranza per le diverse traslitterazioni (ad esempio *Yusha*/*Yuusha*). Se la somiglianza è alta la traccia viene scelta automaticamente (**Trovata**); altrimenti compare **Da verificare** e puoi scegliere la traccia giusta dall'elenco dei candidati, controllarla con **Info** e ascoltarla con ▶, oppure lasciare **Nessuna**. **Scarica selezionati** esegue prima la ricerca per i brani non ancora abbinati e poi scarica da AnisongDB solo quelli con una traccia scelta, con le stesse opzioni di output, controllo dei duplicati e cronologia della scheda AnisongDB. I brani da verificare restano selezionati: scegli la traccia e premi di nuovo il pulsante.
+
+Se la traccia giusta non è tra i candidati, o il brano non è stato trovato, premi **Cerca** nella riga: si apre una ricerca manuale su AnisongDB con titolo e anime già compilati. Usa una o più voci tra **Titolo**, **Anime** e **Artista** (basta una parte del nome; svuota quelle che non servono) e scegli se devono corrispondere tutte o ne basta una. I risultati più simili al brano compaiono per primi; ascoltali con ▶ e premi **Usa** su quello giusto. Durante le partite classificate di AMQ, AnisongDB consente solo la ricerca per anime.
+
+In quei momenti **Trova su AnisongDB** cerca il brano tra le tracce dell'anime; se non lo trova, la riga mostra in azzurro **Ricerca disattivata** (passa il mouse per i dettagli) invece di un errore: riprova più tardi o usa **Cerca** con il nome dell'anime. Gli altri problemi compaiono come **Ricerca non riuscita**, con il motivo anche sotto la tabella.
+
+Le scelte fatte a mano, dal menu dei candidati o con **Cerca**, comprese le esclusioni (**Nessuna**), sono salvate nel browser per ogni brano di anison.online: restano cambiando elenco, ricaricando la pagina e in seguito, e vengono mantenute anche se rilanci **Trova su AnisongDB** (in tabella compaiono come **Scelta salvata**). I risultati della ricerca automatica restano invece in memoria finché la pagina è aperta. Vengono ricordate le ultime 500 scelte.
+
+Le pagine di anison.online vengono lette dal server con al massimo una richiesta al secondo, come chiede il sito. Se il sito cambia la struttura delle pagine, alcuni elenchi potrebbero non essere letti correttamente.
+
 ### Opzioni di output
 
-Il pulsante **Opzioni** consente di scegliere il formato audio **MP3** (predefinito) o **AAC** e di personalizzare il modello del nome con i nomi delle colonne, ad esempio `{Anime} - {Song Name} - {Artist}`. Sono disponibili tutti i campi testuali e numerici elencati nella finestra, inclusi `{Season}`, `{Anno}`, `{Song Type}` e gli ID; le colonne con pulsanti o collegamenti non sono utilizzabili nel nome. `{Anime}` usa la lingua EN o JP scelta nelle opzioni, con ripiego sull'altra lingua se necessario. `{Row Number}` è il numero originario del risultato, non cambia ordinando le righe ed è disponibile nella versione web; nella versione desktop compare `Non disponibile`. I dati mancanti vengono indicati nel nome. I precedenti segnaposto minuscoli restano validi. Non inserire l'estensione nel modello: viene aggiunta automaticamente. I caratteri non validi nei nomi dei file vengono sostituiti.
+Il pulsante **Opzioni** consente di scegliere il formato audio **MP3** (predefinito) o **AAC** e di personalizzare il modello del nome con i nomi delle colonne, ad esempio `{Anime} - {Song Name} - {Artist}`. Sono disponibili tutti i campi testuali e numerici elencati nella finestra, inclusi `{Season}`, `{Anno}`, `{Song Type}` e gli ID; le colonne con pulsanti o collegamenti non sono utilizzabili nel nome. `{Anime}` usa la lingua EN o JP scelta nelle opzioni, con ripiego sull'altra lingua se necessario. `{Row Number}` è il numero originario del risultato e non cambia ordinando le righe. I dati mancanti vengono indicati nel nome. I precedenti segnaposto minuscoli restano validi. Non inserire l'estensione nel modello: viene aggiunta automaticamente. I caratteri non validi nei nomi dei file vengono sostituiti.
 
 Se la traccia ha un file audio viene scaricato quello; il video si usa solo quando l'audio manca. I file vengono scaricati dal server europeo di AMQ (`eudist`), molto più veloce dall'Italia; se non risponde o restituisce un errore, vengono provati automaticamente `naedist` e `nawdist`.
 
 Il programma controlla da solo il formato del file di origine: se è già nel formato scelto viene copiato senza conversione, altrimenti (ad esempio per le tracce disponibili solo come video) l'audio viene convertito tramite FFmpeg (incluso nel container), con una possibile ricodifica con perdita di qualità.
 
 Nei file MP3 e AAC vengono scritti i metadati letti dai lettori musicali: titolo, artista, album (il nome dell'anime, nella lingua EN/JP scelta), compositore, anno, genere "Anime" e un commento con tipo di brano, stagione e arrangiatore. Eventuali tag già presenti nel file originale vengono sostituiti.
-Le opzioni web sono salvate nel browser e valgono per i successivi download; nella GUI desktop valgono fino alla chiusura dell'applicazione.
+Le opzioni web sono salvate nel browser e valgono per i successivi download; nella GUI desktop sono salvate in `.anime-music-downloader/impostazioni.json` nella cartella utente, insieme a colonne, cartella di destinazione e ultima scheda usata.
 
 ### Duplicati e cronologia
 
 I duplicati non vengono scaricati: una traccia viene **saltata** se nella cartella esiste già un file con lo stesso nome oppure se la stessa canzone è già stata scaricata in precedenza e il file è ancora presente. La stessa canzone è riconosciuta tramite l'AMQ Song ID anche quando compare in anime diversi, quindi viene salvata una volta sola. Se cancelli il file, la canzone può essere scaricata di nuovo. I file esistenti non vengono mai sovrascritti.
 
-La sezione **Cronologia download** in fondo alla pagina elenca, dal più recente, ogni tentativo con data, esito (**Scaricato**, **Saltato** o **Non riuscito**), titolo, artista, anime e nome del file o motivo dell'errore. Si può filtrare per esito e svuotare; svuotarla non cancella i file scaricati. Nella versione web la cronologia è salvata sul server nel file `.cronologia-download.json` della cartella dei download (percorso modificabile con la variabile `HISTORY_FILE`), quindi è condivisa da tutti i browser. Nella versione desktop si apre con il pulsante **Cronologia** e viene mostrata anche alla fine di ogni download; è salvata in `.anime-music-downloader/cronologia.json` nella cartella utente. Vengono conservate le ultime 2000 voci.
+La finestra **Cronologia download**, aperta con il pulsante **Cronologia** accanto a **Opzioni** (in entrambe le schede), elenca, dal più recente, ogni tentativo con data, esito (**Scaricato**, **Saltato** o **Non riuscito**), titolo, artista, anime e nome del file o motivo dell'errore. Si può filtrare per esito e svuotare; svuotarla non cancella i file scaricati. Nella versione web la cronologia è salvata sul server nel file `.cronologia-download.json` della cartella dei download (percorso modificabile con la variabile `HISTORY_FILE`), quindi è condivisa da tutti i browser. Anche nella versione desktop si apre con il pulsante **Cronologia** e viene mostrata anche alla fine di ogni download; è salvata in `.anime-music-downloader/cronologia.json` nella cartella utente. Vengono conservate le ultime 2000 voci.
 
 Le tracce presenti nel database possono essere estratti brevi, non brani completi; alcune potrebbero non avere file disponibili. L'accessibilità dipende dal servizio e dalle sue eventuali limitazioni. Scarica e usa i contenuti soltanto quando disponi dei diritti o delle autorizzazioni necessarie, rispettando le condizioni dei servizi.
 
 ## Versione desktop
 
-Rimane disponibile la GUI originale, senza Docker:
+La GUI desktop funziona senza Docker e offre le stesse funzioni della versione web:
 
 ```powershell
 python anime_music_downloader.py
 ```
 
 Servono Python 3 con Tkinter e una connessione a Internet. FFmpeg nel `PATH` è necessario per estrarre l'audio dalle tracce disponibili solo come video.
+
+- scheda **AnisongDB** con ricerca semplice e **Ricerca avanzata** (campi con modalità di confronto, AND/OR, filtri per tipo, broadcast, performance, tipo di anime, intervalli Season e Difficulty);
+- pulsante **Colonne** per scegliere e riordinare le colonne; clic sull'intestazione per ordinare;
+- doppio clic su una riga per i **dettagli della traccia** (crediti, collegamenti ad ANN, MAL, AniDB, AniList, Kitsu e ai file); con il tasto destro si apre l'audio nel browser per ascoltarlo;
+- scheda **anison.online** con classifiche, stagioni, ricerca di brani o anime, novità e link incollati, **Carica altri risultati**, selezione dei primi N brani, **Trova su AnisongDB** e download; con doppio clic su un brano si sceglie tra i candidati o si cerca a mano la traccia. Le scelte fatte a mano sono salvate in `.anime-music-downloader/scelte-anison.json`;
+- **Opzioni** con formato, modello del nome file e lingua EN/JP del nome dell'anime; **Cronologia** filtrabile per esito.
+
+I file vengono salvati nella cartella indicata in fondo alla finestra.
