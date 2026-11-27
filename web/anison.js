@@ -46,6 +46,7 @@
   const searchButton = $("#anison-search-button");
   const matchButton = $("#anison-match");
   const downloadButton = $("#anison-download");
+  const stopButton = $("#anison-stop");
   const selectAll = $("#anison-select-all");
   const body = $("#anison-results");
   const count = $("#anison-count");
@@ -547,10 +548,15 @@
     renderMatch(state);
   }
 
+  // Impostato da «Ferma ricerca»: la ricerca si interrompe prima del brano successivo.
+  let stopRequested = false;
+
+  // Restituisce gli errori e quanti brani sono stati cercati (meno di states.length se interrotta).
   async function matchAll(states, label) {
     const failures = [];
     for (const [index, state] of states.entries()) {
       if (index) await pause(1000);
+      if (stopRequested) return {failures, searched: index};
       status.textContent = `${label} ${index + 1}/${states.length}: ${state.song.title}`;
       try {
         await findMatch(state);
@@ -565,7 +571,7 @@
         }
       }
     }
-    return failures;
+    return {failures, searched: states.length};
   }
 
   form.addEventListener("submit", event => {
@@ -593,19 +599,33 @@
 
   matchButton.addEventListener("click", async () => {
     if (busy) return;
-    const states = selectedRows();
+    const selected = selectedRows();
     setBusy(true);
     errors.textContent = "";
-    const failures = await matchAll(states, "Ricerca su AnisongDB");
+    stopRequested = false;
+    stopButton.disabled = false;
+    stopButton.hidden = false;
+    const {failures, searched} = await matchAll(selected, "Ricerca su AnisongDB");
+    stopButton.hidden = true;
+    // Dopo un'interruzione il riepilogo conta solo i brani già cercati; gli altri restano da cercare.
+    const states = selected.slice(0, searched);
     const found = states.filter(state => chosen(state)).length;
     const excluded = states.filter(state => state.status === "esclusa").length;
     const disabled = states.filter(state => state.status === "disattivata").length;
-    status.textContent = `Ricerca terminata: ${found} brani con una traccia scelta, ` +
+    const stopped = searched < selected.length;
+    status.textContent = `${stopped ? "Ricerca interrotta" : "Ricerca terminata"}: ${found} brani con una traccia scelta, ` +
       `${states.length - found - excluded - disabled - failures.length} da verificare (usa il menu o «Cerca»), ` +
       `${excluded} esclusi, ${failures.length} non riusciti` +
-      `${disabled ? `, ${disabled} con ricerca disattivata su AnisongDB (riprova più tardi)` : ""} (su ${states.length}).`;
+      `${disabled ? `, ${disabled} con ricerca disattivata su AnisongDB (riprova più tardi)` : ""} (su ${states.length}` +
+      `${stopped ? ` cercati, ${selected.length - searched} non cercati` : ""}).`;
     errors.textContent = failures.join("\n");
     setBusy(false);
+  });
+
+  stopButton.addEventListener("click", () => {
+    stopRequested = true;
+    stopButton.disabled = true;
+    status.textContent = "Interruzione della ricerca dopo il brano in corso...";
   });
 
   downloadButton.addEventListener("click", async () => {
@@ -613,7 +633,8 @@
     const states = selectedRows();
     setBusy(true);
     errors.textContent = "";
-    const failures = await matchAll(states.filter(state => state.candidates === null), "Ricerca su AnisongDB");
+    stopRequested = false;
+    const {failures} = await matchAll(states.filter(state => state.candidates === null), "Ricerca su AnisongDB");
     let completed = 0, skipped = 0, unresolved = 0, excluded = 0, disabled = 0;
     for (const [index, state] of states.entries()) {
       const candidate = chosen(state);

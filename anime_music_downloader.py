@@ -399,6 +399,8 @@ class Application(tk.Tk):
         self.anison_rows = []
         self.next_url = None
         self.match_cache = {}
+        # Impostato da «Ferma ricerca»: _match_states si interrompe prima del brano successivo.
+        self.stop_matching = threading.Event()
         self.seasons_state = "idle"
         self.season_years = []
         self.period_map = {}
@@ -1113,6 +1115,9 @@ class Application(tk.Tk):
         ttk.Label(actions, textvariable=self.anison_count).pack(side="left")
         self.register_busy(ttk.Button(actions, text="Scarica selezionati",
                                       command=self.start_anison_download)).pack(side="right")
+        self.stop_button = ttk.Button(actions, text="Ferma ricerca", command=self.request_stop_matching,
+                                      state="disabled")
+        self.stop_button.pack(side="right", padx=(0, 8))
         self.register_busy(ttk.Button(actions, text="Trova su AnisongDB",
                                       command=self.start_matching)).pack(side="right", padx=(0, 8))
         self.register_busy(ttk.Button(actions, text="Scegli traccia...",
@@ -1481,11 +1486,15 @@ class Application(tk.Tk):
         self.show_dialog(dialog, size=(1000, 560), modal=True)
 
     def _match_states(self, states, label):
-        """Cerca le tracce AnisongDB dei brani (nel thread di lavoro); restituisce gli errori."""
+        """Cerca le tracce AnisongDB dei brani (nel thread di lavoro).
+
+        Restituisce gli errori e quanti brani sono stati cercati (meno di len(states) se interrotta)."""
         failures = []
         for index, state in enumerate(states):
             if index:
                 time.sleep(1)
+            if self.stop_matching.is_set():
+                return failures, index
             song = state["song"]
             self.ui(self.anison_status.set, f"{label} {index + 1}/{len(states)}: {song['title']}")
             try:
@@ -1502,29 +1511,45 @@ class Application(tk.Tk):
                 self.match_cache[song["id"]] = candidates
                 apply_candidates(state, candidates, MATCH_THRESHOLD, self.choices.get(song["id"]))
             self.ui(self.render_anison_row, state)
-        return failures
+        return failures, len(states)
+
+    def request_stop_matching(self):
+        self.stop_matching.set()
+        self.stop_button.configure(state="disabled")
+        self.anison_status.set("Interruzione della ricerca dopo il brano in corso...")
 
     def start_matching(self):
         if self.busy:
             return
-        states = self.selected_states()
-        if not states:
+        selected = self.selected_states()
+        if not selected:
             messagebox.showwarning("anison.online", "Seleziona almeno un brano.", parent=self)
             return
 
-        def done(failures):
+        def done(result):
+            self.stop_button.configure(state="disabled")
+            failures, searched = result
+            # Dopo un'interruzione il riepilogo conta solo i brani già cercati.
+            states = selected[:searched]
+            stopped = searched < len(selected)
             found = sum(1 for state in states if chosen(state))
             excluded = sum(1 for state in states if state["status"] == "esclusa")
             disabled = sum(1 for state in states if state["status"] == "disattivata")
             self.anison_status.set(
-                f"Ricerca terminata: {found} brani con una traccia scelta, "
+                f"{'Ricerca interrotta' if stopped else 'Ricerca terminata'}: {found} brani con una traccia scelta, "
                 f"{len(states) - found - excluded - disabled - len(failures)} da verificare (doppio clic per scegliere), "
                 f"{excluded} esclusi, {len(failures)} non riusciti"
                 f"{f', {disabled} con ricerca disattivata su AnisongDB (riprova più tardi)' if disabled else ''} "
-                f"(su {len(states)}).")
+                f"(su {len(states)}{f' cercati, {len(selected) - searched} non cercati' if stopped else ''}).")
             if failures:
                 messagebox.showerror("Trova su AnisongDB", "\n".join(failures), parent=self)
-        self.run_task(lambda: self._match_states(states, "Ricerca su AnisongDB"), done, self.anison_failed)
+
+        def failed(exc):
+            self.stop_button.configure(state="disabled")
+            self.anison_failed(exc)
+        self.stop_matching.clear()
+        self.run_task(lambda: self._match_states(selected, "Ricerca su AnisongDB"), done, failed)
+        self.stop_button.configure(state="normal")
 
     def anison_failed(self, exc):
         self.anison_status.set("Operazione non riuscita.")
@@ -1543,8 +1568,9 @@ class Application(tk.Tk):
         settings = (self.output_format, self.filename_template, self.language)
 
         def work():
-            failures = self._match_states([state for state in states if state["candidates"] is None],
-                                          "Ricerca su AnisongDB")
+            self.stop_matching.clear()
+            failures, _ = self._match_states([state for state in states if state["candidates"] is None],
+                                             "Ricerca su AnisongDB")
             counts = {"completed": 0, "skipped": 0, "unresolved": 0, "excluded": 0, "disabled": 0}
             for index, state in enumerate(states, 1):
                 candidate = chosen(state)
