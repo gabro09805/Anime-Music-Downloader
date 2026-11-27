@@ -4,7 +4,9 @@
 [hidden] { display: none !important; }
 body { margin: 0; }
 main { width: 100%; padding: 48px 24px; }
-header { margin-bottom: 30px; }
+header { margin-bottom: 30px; position: relative; }
+#logout-button { position: absolute; top: 0; right: 0; background: #2a3247; }
+#logout-button:hover { background: #3a4561; }
 .eyebrow { color: #a99bff; letter-spacing: .18em; font-weight: 700; font-size: .75rem; }
 h1 { margin: 8px 0; font-size: clamp(1.8rem, 5vw, 2.8rem); }
 header p, footer, #count, .count { color: #aeb8cc; }
@@ -127,3 +129,10 @@ td > .clip:has(+ .external) { max-width: calc(100% - 22px); margin-right: 6px; }
   #info-dialog { width: calc(100vw - 24px); max-height: calc(100dvh - 24px); padding: 16px; }
   #info-dialog > .section-header { flex-direction: row; align-items: center; top: -16px; }
 }
+.login-page { min-height: 100vh; display: grid; place-items: center; }
+.login { display: grid; gap: 16px; width: min(380px, 100%); background: #1a2030; border: 1px solid #303a50; border-radius: 12px; padding: 28px; }
+.login h1 { font-size: 1.6rem; margin: 0 0 8px; }
+.login .eyebrow { margin: 0; }
+.login input[type="text"], .login input[type="password"] { background: #101522; color: #fff; border: 1px solid #46536b; border-radius: 7px; padding: 11px; font: inherit; width: 100%; }
+.login .remember { display: flex; align-items: center; gap: 8px; }
+#login-error { color: #ff9a9a; margin: 0; }

@@ -25,7 +25,7 @@ volumes:
 
 Per esempio, sostituisci il primo `8080` per cambiare la porta del computer e `./downloads` con la cartella desiderata. Lascia invariati il secondo `8080` e `/downloads`, che sono i valori nel container. `0.0.0.0` pubblica la porta su tutte le interfacce IPv4; puoi sostituirlo con l'indirizzo IP locale del server per limitarla a quell'interfaccia, oppure con `127.0.0.1` per consentire solo accessi locali.
 
-In alternativa, senza modificare il file, imposta le variabili `APP_BIND_ADDRESS`, `APP_PORT`, `DOWNLOAD_DIR` e `CONFIG_DIR` (cartella delle impostazioni, predefinita `./config`) in un file `.env` nella stessa cartella di `compose.yaml`:
+In alternativa, senza modificare il file, imposta le variabili `APP_BIND_ADDRESS`, `APP_PORT`, `DOWNLOAD_DIR` e `CONFIG_DIR` (cartella delle impostazioni, predefinita `./config`) in un file `.env` nella stessa cartella di `compose.yaml`. Il file [`.env.example`](.env.example) elenca tutte le variabili disponibili: copialo in `.env` (`Copy-Item .env.example .env`) e modificalo. Per esempio:
 
 ```dotenv
 APP_BIND_ADDRESS=192.168.1.4
@@ -54,7 +54,18 @@ In alternativa puoi usare un volume Docker al posto di una cartella: imposta ad 
 
 Con l'esempio sopra apri **http://192.168.1.4:8090**; quando la porta è associata solo a quell'interfaccia, `localhost` potrebbe non funzionare. Per fermare il servizio usa `docker compose down`; i file scaricati restano nella cartella scelta.
 
-Il servizio non ha autenticazione: chiunque possa raggiungerlo può usarlo e avviare download sul server. L'app accetta indirizzi IPv4 privati (10.x.x.x, 172.16–31.x.x e 192.168.x.x), localhost e i nomi host indicati in `ALLOWED_HOSTS` (vedi sotto). Il controllo dell'indirizzo non sostituisce un firewall: limita l'accesso alla rete fidata e non esporre la porta su Internet. La pagina deve rimanere aperta durante i download selezionati.
+Senza utente e password (vedi sotto) chiunque possa raggiungere il servizio può usarlo e avviare download sul server. L'app accetta indirizzi IPv4 privati (10.x.x.x, 172.16–31.x.x e 192.168.x.x), localhost e i nomi host indicati in `ALLOWED_HOSTS` (vedi sotto). Il controllo dell'indirizzo non sostituisce un firewall: limita l'accesso alla rete fidata e non esporre la porta su Internet. La pagina deve rimanere aperta durante i download selezionati.
+
+### Accesso con utente e password
+
+Per chiedere un login prima di aprire la pagina, imposta utente e password nel file `.env` (oppure direttamente nella sezione `environment` di `compose.yaml`) e ricrea il container con `docker compose up -d`:
+
+```dotenv
+APP_USERNAME=mario
+APP_PASSWORD=una-password-lunga
+```
+
+Il login vale solo per la versione web in Docker; l'app desktop non lo usa. Lasciando vuote entrambe le variabili l'accesso resta libero; impostarne solo una impedisce l'avvio del container. Con **Ricorda l'accesso** il browser resta collegato per 30 giorni, altrimenti fino alla chiusura del browser (al massimo 24 ore). Il pulsante **Esci** in alto a destra chiude la sessione. Cambiando utente o password tutti i dispositivi devono accedere di nuovo. La chiave che firma gli accessi è salvata in `config/.chiave-sessione`: eliminala e riavvia il container per disconnettere tutti. Su HTTP la password viaggia in chiaro: da Internet usa sempre HTTPS (ad esempio con Nginx Proxy Manager, sotto).
 
 ### Accesso da Internet con Nginx Proxy Manager
 
@@ -69,9 +80,9 @@ Ricrea il container con `docker compose up -d`. In Nginx Proxy Manager crea un *
 - **Domain Names**: `musica.example.com`
 - **Scheme**: `http`; **Forward Hostname / IP**: l'indirizzo IP del server (ad esempio `192.168.1.4`); **Forward Port**: la porta dell'app (`8080`)
 - scheda **SSL**: richiedi un certificato Let's Encrypt e attiva **Force SSL**
-- **Access List**: crea una lista con utente e password e assegnala al Proxy Host
+- **Access List** (facoltativa se hai impostato `APP_USERNAME` e `APP_PASSWORD`): una lista con utente e password aggiunge un secondo livello di protezione
 
-L'app non ha autenticazione: senza Access List chiunque conosca l'indirizzo può usarla e scaricare file sul server. Il dominio deve puntare all'IP pubblico e il router deve inoltrare le porte 80 e 443 a Nginx Proxy Manager, non la porta dell'app. L'accesso dalla rete locale tramite IP continua a funzionare. Nginx Proxy Manager inoltra per impostazione predefinita l'header `Host`; non sostituirlo con configurazioni personalizzate.
+Senza login dell'app né Access List chiunque conosca l'indirizzo può usarla e scaricare file sul server. Il dominio deve puntare all'IP pubblico e il router deve inoltrare le porte 80 e 443 a Nginx Proxy Manager, non la porta dell'app. L'accesso dalla rete locale tramite IP continua a funzionare. Nginx Proxy Manager inoltra per impostazione predefinita l'header `Host`; non sostituirlo con configurazioni personalizzate.
 
 ## Utilizzo
 

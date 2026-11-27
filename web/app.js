@@ -522,6 +522,14 @@ function setBusy(value) {
   updateSelection();
 }
 
+document.getElementById("logout-button").addEventListener("click", async () => {
+  try {
+    await post("/api/logout", {});
+  } finally {
+    location.replace("/login");
+  }
+});
+
 async function post(path, body) {
   const response = await fetch(path, {
     method: "POST",
@@ -529,6 +537,10 @@ async function post(path, body) {
     body: JSON.stringify(body)
   });
   const data = await response.json();
+  if (response.status === 401 && data.code === "accesso_richiesto") {
+    // Accesso scaduto o revocato: si torna alla pagina di login.
+    location.replace("/login");
+  }
   if (!response.ok) {
     const error = new Error(data.error || `Errore HTTP ${response.status}`);
     error.code = data.code;

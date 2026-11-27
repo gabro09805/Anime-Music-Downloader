@@ -1,7 +1,12 @@
+import hashlib
+import hmac
 import json
 import logging
 import os
+import secrets
 import threading
+import time
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
@@ -17,11 +22,13 @@ DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/downloads"))
 HISTORY = DownloadHistory(os.environ.get("HISTORY_FILE") or DOWNLOAD_DIR / ".cronologia-download.json")
 # Opzioni dell'interfaccia web, condivise da tutti i browser (nel container: la cartella /config).
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR") or DOWNLOAD_DIR)
-API_PATHS = ("/api/search", "/api/download", "/api/options/validate", "/api/history", "/api/history/clear",
+API_PATHS = ("/api/login", "/api/logout", "/api/search", "/api/download", "/api/options/validate", "/api/history", "/api/history/clear",
              "/api/settings", "/api/anison/list", "/api/anison/seasons", "/api/anison/match")
 HISTORY_FIELDS = ("time", "status", "annSongId", "title", "artist", "anime", "file", "message")
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/login": ("login.html", "text/html; charset=utf-8"),
+    "/login.js": ("login.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/anison.js": ("anison.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -30,6 +37,21 @@ MAX_REQUEST_SIZE = 16384
 MAX_SAVED_CHOICES = 500
 # Segnaposto di index.html sostituito con le impostazioni salvate, lette dalla pagina all'avvio.
 SETTINGS_MARKER = b'<script id="saved-settings" type="application/json">{}</script>'
+# Il pulsante "Esci" di index.html è visibile solo quando l'accesso con password è attivo.
+LOGOUT_MARKER = b'<button id="logout-button" type="button" hidden>'
+# Accesso con utente e password, attivo solo se entrambi sono impostati (es. nel compose di Docker).
+LOGIN_USER = os.environ.get("APP_USERNAME", "")
+LOGIN_PASSWORD = os.environ.get("APP_PASSWORD", "")
+SESSION_COOKIE = "amd_sessione"
+SESSION_SECONDS = 24 * 3600
+REMEMBER_SECONDS = 30 * 24 * 3600
+# Risorse e operazioni disponibili anche senza aver effettuato l'accesso.
+PUBLIC_PATHS = ("/login", "/login.js", "/style.css", "/api/login", "/api/logout")
+# I tentativi di accesso passano uno alla volta e quelli errati attendono: rallenta chi prova le password.
+LOGIN_LOCK = threading.Lock()
+FAILED_LOGIN_DELAY = 1.0
+KEY_LOCK = threading.Lock()
+_session_key = []
 PRIVATE_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 # Nomi host aggiuntivi (es. il dominio pubblicato tramite reverse proxy), separati da virgole.
 ALLOWED_HOSTS = frozenset(
@@ -114,6 +136,57 @@ class WebSettings:
 
 
 SETTINGS = WebSettings(CONFIG_DIR / "impostazioni-web.json")
+SESSION_KEY_FILE = CONFIG_DIR / ".chiave-sessione"
+
+
+def login_enabled():
+    return bool(LOGIN_USER and LOGIN_PASSWORD)
+
+
+def session_key():
+    """Chiave che firma i cookie di accesso, salvata in CONFIG_DIR perché l'accesso ricordato resti dopo un riavvio."""
+    with KEY_LOCK:
+        if not _session_key:
+            try:
+                key = bytes.fromhex(SESSION_KEY_FILE.read_text(encoding="ascii").strip())
+                if len(key) < 32:
+                    raise ValueError("Chiave troppo corta.")
+            except (OSError, ValueError):
+                key = secrets.token_bytes(32)
+                try:
+                    SESSION_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    SESSION_KEY_FILE.write_text(key.hex(), encoding="ascii")
+                except OSError:
+                    logging.warning("Impossibile salvare la chiave di sessione: gli accessi scadranno al riavvio")
+            _session_key.append(key)
+        return _session_key[0]
+
+
+def session_signature(expiry):
+    # Utente e password fanno parte della firma: cambiandoli nel compose, gli accessi esistenti decadono.
+    message = "\0".join((LOGIN_USER, LOGIN_PASSWORD, str(expiry))).encode("utf-8")
+    return hmac.new(session_key(), message, hashlib.sha256).hexdigest()
+
+
+def session_token(seconds):
+    expiry = int(time.time()) + seconds
+    return f"{expiry}.{session_signature(expiry)}"
+
+
+def valid_session(token):
+    expiry, _, signature = token.partition(".")
+    if not expiry.isdigit() or len(expiry) > 12 or int(expiry) <= time.time():
+        return False
+    return hmac.compare_digest(signature, session_signature(int(expiry)))
+
+
+def check_credentials(username, password):
+    if not isinstance(username, str) or not isinstance(password, str):
+        return False
+    # Confronto a tempo costante di entrambi i campi, anche quando il primo è già errato.
+    user_ok = hmac.compare_digest(username.encode("utf-8"), LOGIN_USER.encode("utf-8"))
+    password_ok = hmac.compare_digest(password.encode("utf-8"), LOGIN_PASSWORD.encode("utf-8"))
+    return user_ok and password_ok
 
 
 def same_origin(origin, host):
@@ -141,8 +214,48 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
-    def send_data(self, status, data, content_type):
+    def authorized(self):
+        if not login_enabled():
+            return True
+        try:
+            morsel = SimpleCookie(self.headers.get("Cookie", "")).get(SESSION_COOKIE)
+        except CookieError:
+            return False
+        return morsel is not None and valid_session(morsel.value)
+
+    def redirect(self, location):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    @staticmethod
+    def session_cookie(token, max_age, secure):
+        cookie = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
+        if max_age is not None:
+            cookie += f"; Max-Age={max_age}"
+        return cookie + ("; Secure" if secure else "")
+
+    def login(self, body, secure):
+        if not login_enabled():
+            self.send_json(200, {"ok": True})
+            return
+        with LOGIN_LOCK:
+            if not check_credentials(body.get("username"), body.get("password")):
+                time.sleep(FAILED_LOGIN_DELAY)
+                self.send_json(401, {"error": "Utente o password non corretti."})
+                return
+        remember = body.get("remember") is True
+        token = session_token(REMEMBER_SECONDS if remember else SESSION_SECONDS)
+        # Senza "Ricorda l'accesso" il cookie non ha durata e sparisce alla chiusura del browser.
+        cookie = self.session_cookie(token, REMEMBER_SECONDS if remember else None, secure)
+        self.send_json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+    def send_data(self, status, data, content_type, headers=None):
         self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -150,16 +263,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def send_json(self, status, value):
-        self.send_data(status, json.dumps(value, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+    def send_json(self, status, value, headers=None):
+        self.send_data(status, json.dumps(value, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
+                       headers)
 
     def do_GET(self):
         if not self.valid_host():
             self.send_json(403, {"error": "Host non autorizzato."})
             return
-        resource = STATIC_FILES.get(urlsplit(self.path).path)
+        path = urlsplit(self.path).path
+        resource = STATIC_FILES.get(path)
         if resource is None:
             self.send_json(404, {"error": "Pagina non trovata."})
+            return
+        authorized = self.authorized()
+        if path == "/login" and authorized:
+            self.redirect("/")
+            return
+        if path not in PUBLIC_PATHS and not authorized:
+            if path == "/":
+                self.redirect("/login")
+            else:
+                self.send_json(401, {"error": "Accesso richiesto.", "code": "accesso_richiesto"})
             return
         filename, content_type = resource
         try:
@@ -177,6 +302,8 @@ class Handler(BaseHTTPRequestHandler):
             # "<" è codificato perché il JSON finisce dentro un tag <script>.
             payload = json.dumps(settings, ensure_ascii=False).replace("<", r"\u003c").encode("utf-8")
             data = data.replace(SETTINGS_MARKER, SETTINGS_MARKER.replace(b"{}", payload))
+            if login_enabled():
+                data = data.replace(LOGOUT_MARKER, LOGOUT_MARKER.replace(b" hidden", b""))
         self.send_data(200, data, content_type)
 
     def do_POST(self):
@@ -192,6 +319,9 @@ class Handler(BaseHTTPRequestHandler):
         if not allowed:
             self.send_json(403, {"error": "Origine della richiesta non autorizzata."})
             return
+        if self.path not in PUBLIC_PATHS and not self.authorized():
+            self.send_json(401, {"error": "Accesso richiesto.", "code": "accesso_richiesto"})
+            return
         if self.headers.get_content_type() != "application/json":
             self.send_json(415, {"error": "La richiesta deve essere in formato JSON."})
             return
@@ -202,7 +332,12 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 raise ValueError("Richiesta non valida.")
-            if self.path == "/api/search":
+            if self.path == "/api/login":
+                self.login(body, origin.scheme == "https")
+            elif self.path == "/api/logout":
+                self.send_json(200, {"ok": True},
+                               {"Set-Cookie": self.session_cookie("", 0, origin.scheme == "https")})
+            elif self.path == "/api/search":
                 if body.get("advanced") is not None:
                     songs = advanced_search(body["advanced"])
                 else:
@@ -269,10 +404,12 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if not DOWNLOAD_DIR.is_dir():
         raise SystemExit(f"La cartella dei download non esiste: {DOWNLOAD_DIR}")
+    if bool(LOGIN_USER) != bool(LOGIN_PASSWORD):
+        raise SystemExit("Per attivare l'accesso imposta sia APP_USERNAME sia APP_PASSWORD (oppure nessuno dei due).")
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"Server in ascolto sulla porta {port}; download in {DOWNLOAD_DIR}, impostazioni in {CONFIG_DIR}",
-          flush=True)
+    print(f"Server in ascolto sulla porta {port}; download in {DOWNLOAD_DIR}, impostazioni in {CONFIG_DIR}; "
+          f"accesso con password {'attivo' if login_enabled() else 'disattivato'}", flush=True)
     server.serve_forever()
 
 

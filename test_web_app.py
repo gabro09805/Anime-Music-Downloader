@@ -285,6 +285,95 @@ class WebTests(unittest.TestCase):
         with patch.object(web_app, "match_song", side_effect=ValueError("titolo mancante")):
             self.assertEqual(self.post("/api/anison/match", {"title": ""})[0], 400)
 
+    def raw_request(self, method, path, body=None, headers=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response, data
+
+    def enable_login(self):
+        for name, value in (("LOGIN_USER", "utente"), ("LOGIN_PASSWORD", "segreta"), ("FAILED_LOGIN_DELAY", 0),
+                            ("SESSION_KEY_FILE", self.history_dir / "config" / ".chiave-sessione"),
+                            ("_session_key", [])):
+            patcher = patch.object(web_app, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def login(self, password="segreta", remember=False, origin=None):
+        return self.raw_request("POST", "/api/login", json.dumps(
+            {"username": "utente", "password": password, "remember": remember}), {
+            "Content-Type": "application/json", "Origin": origin or f"http://{self.host}"})
+
+    def test_login_disabled_by_default(self):
+        self.assertEqual(self.request("GET", "/")[0], 200)
+        response, _ = self.raw_request("GET", "/login")
+        self.assertEqual((response.status, response.getheader("Location")), (303, "/"))
+        self.assertNotIn(b'id="logout-button" type="button">', self.request("GET", "/")[1])
+
+    def test_login_protects_pages_and_api(self):
+        self.enable_login()
+        response, _ = self.raw_request("GET", "/")
+        self.assertEqual((response.status, response.getheader("Location")), (303, "/login"))
+        self.assertEqual(self.request("GET", "/app.js")[0], 401)
+        self.assertEqual(self.request("GET", "/login")[0], 200)
+        self.assertEqual(self.request("GET", "/login.js")[0], 200)
+        self.assertEqual(self.request("GET", "/style.css")[0], 200)
+        status, data = self.post("/api/history", {})
+        self.assertEqual((status, json.loads(data)["code"]), (401, "accesso_richiesto"))
+        # Il login resta soggetto ai controlli di origine.
+        self.assertEqual(self.login(origin="http://evil.example")[0].status, 403)
+
+        response, data = self.login(password="sbagliata")
+        self.assertEqual(response.status, 401)
+        self.assertIsNone(response.getheader("Set-Cookie"))
+
+        response, _ = self.login()
+        self.assertEqual(response.status, 200)
+        cookie = response.getheader("Set-Cookie")
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("SameSite=Strict", cookie)
+        self.assertNotIn("Max-Age", cookie)
+        self.assertNotIn("Secure", cookie)
+        session = {"Cookie": cookie.split(";")[0]}
+        status, data = self.request("GET", "/", headers=session)
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="logout-button" type="button">', data)
+        self.assertEqual(self.request("GET", "/app.js", headers=session)[0], 200)
+        response, _ = self.raw_request("GET", "/login", headers=session)
+        self.assertEqual(response.status, 303)
+        status, _ = self.request("POST", "/api/history", "{}", {
+            "Content-Type": "application/json", "Origin": f"http://{self.host}", **session})
+        self.assertEqual(status, 200)
+        self.assertTrue((self.history_dir / "config" / ".chiave-sessione").is_file())
+
+        # Firme alterate, scadute o con credenziali cambiate non valgono.
+        token = session["Cookie"].split("=", 1)[1]
+        expiry = token.split(".")[0]
+        for bad in (token[:-1] + ("0" if token[-1] != "0" else "1"), f"1.{web_app.session_signature(1)}",
+                    f"{expiry}.", "rotto", f"{expiry}x.{token.split('.')[1]}"):
+            self.assertEqual(self.request("GET", "/app.js", headers={"Cookie": f"amd_sessione={bad}"})[0], 401)
+        with patch.object(web_app, "LOGIN_PASSWORD", "nuova"):
+            self.assertEqual(self.request("GET", "/app.js", headers=session)[0], 401)
+
+        response, _ = self.raw_request("POST", "/api/logout", "{}", {
+            "Content-Type": "application/json", "Origin": f"http://{self.host}", **session})
+        self.assertEqual(response.status, 200)
+        self.assertIn("Max-Age=0", response.getheader("Set-Cookie"))
+
+    def test_login_remember_and_https_cookie(self):
+        self.enable_login()
+        with patch.object(web_app, "ALLOWED_HOSTS", frozenset({"musica.example.com"})):
+            response, _ = self.raw_request("POST", "/api/login", json.dumps(
+                {"username": "utente", "password": "segreta", "remember": True}), {
+                "Host": "musica.example.com", "Origin": "https://musica.example.com",
+                "Content-Type": "application/json"})
+        self.assertEqual(response.status, 200)
+        cookie = response.getheader("Set-Cookie")
+        self.assertIn(f"Max-Age={web_app.REMEMBER_SECONDS}", cookie)
+        self.assertIn("Secure", cookie)
+
 
 if __name__ == "__main__":
     unittest.main()

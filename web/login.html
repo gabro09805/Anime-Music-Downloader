@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Accesso · Anime Music Downloader</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/login.js" defer></script>
+</head>
+<body>
+  <main class="login-page">
+    <form id="login-form" class="login">
+      <p class="eyebrow">ANISONGDB · ANISON.ONLINE</p>
+      <h1>Anime Music Downloader</h1>
+      <label>Utente
+        <input id="login-username" type="text" autocomplete="username" required autofocus>
+      </label>
+      <label>Password
+        <input id="login-password" type="password" autocomplete="current-password" required>
+      </label>
+      <label class="remember">
+        <input id="login-remember" type="checkbox"> Ricorda l'accesso
+      </label>
+      <p id="login-error" role="alert" hidden></p>
+      <button id="login-button" type="submit">Accedi</button>
+    </form>
+  </main>
+</body>
+</html>

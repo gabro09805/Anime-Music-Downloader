@@ -10,6 +10,9 @@ services:
       - "${APP_BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-8080}:8080"
     environment:
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
+      # Accesso alla pagina: imposta entrambi (qui o nel file .env); vuoti = nessun login.
+      APP_USERNAME: "${APP_USERNAME:-}"
+      APP_PASSWORD: "${APP_PASSWORD:-}"
     volumes:
       - "${DOWNLOAD_DIR:-./downloads}:/downloads"
       - "${CONFIG_DIR:-./config}:/config"
