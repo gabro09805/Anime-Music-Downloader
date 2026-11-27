@@ -185,28 +185,40 @@
 
   // --- Abbinamenti: memoria della sessione e scelte salvate --------------------------------------
   // I risultati della ricerca automatica restano in memoria finché la pagina è aperta; le scelte fatte
-  // a mano (menu dei candidati o ricerca manuale) sono salvate nel browser e valgono anche dopo.
+  // a mano (menu dei candidati o ricerca manuale) sono salvate sul server e valgono in ogni browser.
   const choicesKey = "animeMusicAnisonChoices";
   const maxSavedChoices = 500;
   const matchCache = new Map();
   let savedChoices = new Map();
+  let legacyChoices = false;
   try {
-    const saved = JSON.parse(localStorage.getItem(choicesKey) || "[]");
+    const {value: saved, legacy} = savedSetting("anisonChoices", choicesKey);
     if (Array.isArray(saved)) savedChoices = new Map(saved.filter(item =>
       Array.isArray(item) && Number.isSafeInteger(item[0]) && item[1] && (item[1].none === true ||
         (item[1].candidate && Number.isSafeInteger(item[1].candidate.id)))));
+    legacyChoices = legacy;
   } catch { /* nessuna scelta salvata leggibile */ }
+  if (legacyChoices) {
+    // Le scelte rimaste nel browser passano sul server una alla volta, nello stesso ordine; se il server
+    // non risponde si riprova al prossimo caricamento.
+    (async () => {
+      let saved = 0;
+      for (const [id, value] of [...savedChoices]) {
+        try { await saveSetting("anisonChoice", value, {id}); saved++; } catch (error) { if (!saved) throw error; }
+      }
+      try { localStorage.removeItem(choicesKey); } catch { /* restano anche nel browser */ }
+    })().catch(() => { /* nessuna scelta trasferita */ });
+  }
 
   function saveChoice(state) {
     const candidate = chosen(state);
+    const value = candidate ? {candidate} : {none: true};
     savedChoices.delete(state.song.id);
-    savedChoices.set(state.song.id, candidate ? {candidate} : {none: true});
+    savedChoices.set(state.song.id, value);
     while (savedChoices.size > maxSavedChoices) savedChoices.delete(savedChoices.keys().next().value);
-    try {
-      localStorage.setItem(choicesKey, JSON.stringify([...savedChoices]));
-    } catch (error) {
-      errors.textContent = `Impossibile salvare la scelta nel browser: ${error.message}`;
-    }
+    saveSetting("anisonChoice", value, {id: state.song.id}).catch(error => {
+      errors.textContent = `Impossibile salvare la scelta sul server: ${error.message}`;
+    });
   }
 
   const statusBadges = {

@@ -1,5 +1,6 @@
 __pycache__
 *.pyc
 downloads
+config
 .git
 .env

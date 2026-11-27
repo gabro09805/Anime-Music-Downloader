@@ -27,6 +27,34 @@ const busyListeners = [];
 let sortColumn = null;
 let sortAscending = true;
 
+// Opzioni, colonne e scelte di anison.online sono salvate sul server (cartella /config) e incluse
+// nella pagina, così valgono in ogni browser. I valori rimasti nel browser dalle versioni precedenti
+// vengono usati finché il server non ne ha e poi trasferiti sul server.
+const savedSettings = (() => {
+  try {
+    const value = JSON.parse(document.querySelector("#saved-settings").textContent);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch {
+    return {};
+  }
+})();
+
+function savedSetting(key, legacyKey) {
+  if (savedSettings[key] !== undefined) return {value: savedSettings[key], legacy: false};
+  const raw = localStorage.getItem(legacyKey);
+  return {value: raw === null ? null : JSON.parse(raw), legacy: raw !== null};
+}
+
+function saveSetting(key, value, extra = {}) {
+  return post("/api/settings", {key, value, ...extra});
+}
+
+function migrateSetting(key, legacyKey, value) {
+  saveSetting(key, value).then(() => {
+    try { localStorage.removeItem(legacyKey); } catch { /* il valore resta anche nel browser */ }
+  }, () => { /* si riprova al prossimo caricamento */ });
+}
+
 const columns = [
   {key:"info", label:"Info", action:true, visible:true},
   {key:"row", label:"Row Number", value:(s, i) => i + 1},
@@ -56,21 +84,20 @@ const columnOrderKey = "animeMusicColumnOrder";
 let visibleColumns = new Set(columns.filter(column => column.visible).map(column => column.key));
 let songsByRow = new WeakMap();
 try {
-  const saved = localStorage.getItem(columnsKey);
-  if (saved !== null) {
-    const parsed = JSON.parse(saved);
+  const {value: parsed, legacy} = savedSetting("columns", columnsKey);
+  if (parsed !== null) {
     if (!Array.isArray(parsed) || parsed.some(key => typeof key !== "string" || !columns.some(c => c.key === key))) {
       throw new Error("Elenco colonne non valido.");
     }
     visibleColumns = new Set(parsed);
+    if (legacy) migrateSetting("columns", columnsKey, parsed);
   }
 } catch (error) {
   errors.textContent = `Impossibile leggere le colonne salvate: ${error.message}`;
 }
 try {
-  const saved = localStorage.getItem(columnOrderKey);
-  if (saved !== null) {
-    const order = JSON.parse(saved);
+  const {value: order, legacy} = savedSetting("columnOrder", columnOrderKey);
+  if (order !== null) {
     if (!Array.isArray(order) || order.some(key => typeof key !== "string") || new Set(order).size !== order.length) {
       throw new Error("Ordine delle colonne non valido.");
     }
@@ -78,6 +105,7 @@ try {
     const restored = order.map(key => byKey.get(key)).filter(Boolean);
     const included = new Set(restored.map(column => column.key));
     columns.splice(0, columns.length, ...restored, ...columns.filter(column => !included.has(column.key)));
+    if (legacy) migrateSetting("columnOrder", columnOrderKey, order);
   }
 } catch (error) {
   errors.textContent = `Impossibile leggere l'ordine delle colonne: ${error.message}`;
@@ -269,13 +297,10 @@ function moveColumn(key, direction) {
   if (target < 0 || target >= columns.length) return;
   const next = [...columns];
   [next[index], next[target]] = [next[target], next[index]];
-  try {
-    localStorage.setItem(columnOrderKey, JSON.stringify(next.map(column => column.key)));
-  } catch (error) {
-    columnOrderError.textContent = `Impossibile salvare l'ordine delle colonne: ${error.message}`;
-    return;
-  }
   columnOrderError.textContent = "";
+  saveSetting("columnOrder", next.map(column => column.key)).catch(error => {
+    columnOrderError.textContent = `Impossibile salvare l'ordine delle colonne: ${error.message}`;
+  });
   columns.splice(0, columns.length, ...next);
   for (const column of columns) {
     header.appendChild(columnHeaders.get(column.key));
@@ -314,14 +339,11 @@ for (const column of columns) {
   checkbox.addEventListener("change", () => {
     const next = new Set(visibleColumns);
     if (checkbox.checked) next.add(column.key); else next.delete(column.key);
-    try {
-      localStorage.setItem(columnsKey, JSON.stringify([...next]));
-      visibleColumns = next;
-      applyColumns();
-    } catch (error) {
-      checkbox.checked = visibleColumns.has(column.key);
+    visibleColumns = next;
+    applyColumns();
+    saveSetting("columns", [...next]).catch(error => {
       errors.textContent = `Impossibile salvare le colonne: ${error.message}`;
-    }
+    });
   });
   label.append(checkbox, document.createTextNode(column.label));
   const up = actionButton("↑", () => moveColumn(column.key, -1));
@@ -400,16 +422,16 @@ function searchPayload() {
 }
 
 try {
-  const saved = localStorage.getItem(storageKey);
-  if (saved !== null) {
-    const parsed = JSON.parse(saved);
+  const {value: parsed, legacy} = savedSetting("options", storageKey);
+  if (parsed !== null) {
     // Il vecchio formato "originale" non esiste più: equivale a MP3, che non riconverte un MP3 di origine.
     if (parsed && parsed.format === "originale") parsed.format = "mp3";
     if (!parsed || typeof parsed.format !== "string" || typeof parsed.template !== "string" ||
         !["mp3", "aac"].includes(parsed.format)) {
       throw new Error("Impostazioni salvate non valide.");
     }
-    options = {...options, ...parsed, language: parsed.language === "JP" ? "JP" : "EN"};
+    options = {format: parsed.format, template: parsed.template, language: parsed.language === "JP" ? "JP" : "EN"};
+    if (legacy) migrateSetting("options", storageKey, options);
   }
 } catch (error) {
   errors.textContent = `Impossibile leggere le opzioni salvate; vengono usate quelle predefinite: ${error.message}`;
@@ -435,8 +457,7 @@ optionsForm.addEventListener("submit", async event => {
   cancelOptions.disabled = true;
   optionsError.textContent = "";
   try {
-    await post("/api/options/validate", next);
-    localStorage.setItem(storageKey, JSON.stringify(next));
+    await saveSetting("options", next);
     options = next;
     updateAnimeNames();
     optionsDialog.close();

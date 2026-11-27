@@ -32,6 +32,9 @@ class WebTests(unittest.TestCase):
         history = patch.object(web_app, "HISTORY", song_service.DownloadHistory(self.history_dir / "history.json"))
         history.start()
         self.addCleanup(history.stop)
+        settings = patch.object(web_app, "SETTINGS", web_app.WebSettings(self.history_dir / "config" / "settings.json"))
+        settings.start()
+        self.addCleanup(settings.stop)
 
     def request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
@@ -110,6 +113,47 @@ class WebTests(unittest.TestCase):
             status, data = self.post("/api/download", {"id": 3, "format": "wav", "template": "{titolo}"})
             self.assertEqual(status, 400)
             lookup.assert_not_called()
+
+    def test_settings_are_saved_on_server_and_embedded_in_page(self):
+        def page_settings():
+            page = self.request("GET", "/")[1].decode("utf-8")
+            start = page.index('<script id="saved-settings" type="application/json">') + 52
+            return page[start:page.index("</script>", start)]
+
+        self.assertEqual(page_settings(), "{}")
+        options = {"format": "aac", "template": "{Anime} - {Song Name}", "language": "JP", "extra": 1}
+        self.assertEqual(self.post("/api/settings", {"key": "options", "value": options})[0], 200)
+        self.assertEqual(self.post("/api/settings", {"key": "columns", "value": ["anime", "title"]})[0], 200)
+        self.assertEqual(self.post("/api/settings", {"key": "columnOrder", "value": ["title", "anime"]})[0], 200)
+        candidate = {"id": 7, "title": "</script><script>alert(1)</script>"}
+        self.assertEqual(self.post("/api/settings", {"key": "anisonChoice", "id": 1, "value": {"none": True}})[0], 200)
+        self.assertEqual(self.post("/api/settings", {"key": "anisonChoice", "id": 2,
+                                                     "value": {"candidate": candidate}})[0], 200)
+        # Una nuova scelta per lo stesso brano sostituisce la precedente e diventa la più recente.
+        self.assertEqual(self.post("/api/settings", {"key": "anisonChoice", "id": 1,
+                                                     "value": {"candidate": {"id": 8}}})[0], 200)
+        embedded = page_settings()
+        self.assertNotIn("</script>", embedded)
+        self.assertEqual(json.loads(embedded), {
+            "options": {"format": "aac", "template": "{Anime} - {Song Name}", "language": "JP"},
+            "columns": ["anime", "title"], "columnOrder": ["title", "anime"],
+            "anisonChoices": [[2, {"candidate": candidate}], [1, {"candidate": {"id": 8}}]],
+        })
+        self.assertEqual(json.loads((self.history_dir / "config" / "settings.json").read_text("utf-8")),
+                         json.loads(embedded))
+        for body in ({"key": "options", "value": {"format": "wav", "template": "{Anime}", "language": "EN"}},
+                     {"key": "options", "value": {"format": "mp3", "template": "{nope}", "language": "EN"}},
+                     {"key": "options", "value": {"format": "mp3", "template": "{Anime}", "language": "FR"}},
+                     {"key": "columns", "value": ["anime", "anime"]}, {"key": "columnOrder", "value": "anime"},
+                     {"key": "anisonChoice", "id": True, "value": {"none": True}},
+                     {"key": "anisonChoice", "id": 3, "value": {"none": True, "candidate": {"id": 1}}},
+                     {"key": "anisonChoice", "id": 3, "value": {"candidate": {"id": "1"}}},
+                     {"key": "unknown", "value": 1}):
+            self.assertEqual(self.post("/api/settings", body)[0], 400, body)
+        self.assertEqual(self.post("/api/settings", {"key": "columns", "value": []}, "http://evil.example")[0], 403)
+        with patch.object(web_app, "MAX_SAVED_CHOICES", 2):
+            self.post("/api/settings", {"key": "anisonChoice", "id": 3, "value": {"none": True}})
+        self.assertEqual([item[0] for item in json.loads(page_settings())["anisonChoices"]], [1, 3])
 
     def test_download_language_and_row_number(self):
         with patch.object(web_app, "get_song", return_value={"annSongId": 3}) as lookup, \

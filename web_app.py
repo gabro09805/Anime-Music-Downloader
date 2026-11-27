@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
@@ -14,8 +15,10 @@ from song_service import (DEFAULT_TEMPLATE, STATUS_FAILED, DownloadHistory, Sear
 ROOT = Path(__file__).resolve().parent
 DOWNLOAD_DIR = Path(os.environ.get("DOWNLOAD_DIR", "/downloads"))
 HISTORY = DownloadHistory(os.environ.get("HISTORY_FILE") or DOWNLOAD_DIR / ".cronologia-download.json")
+# Opzioni dell'interfaccia web, condivise da tutti i browser (nel container: la cartella /config).
+CONFIG_DIR = Path(os.environ.get("CONFIG_DIR") or DOWNLOAD_DIR)
 API_PATHS = ("/api/search", "/api/download", "/api/options/validate", "/api/history", "/api/history/clear",
-             "/api/anison/list", "/api/anison/seasons", "/api/anison/match")
+             "/api/settings", "/api/anison/list", "/api/anison/seasons", "/api/anison/match")
 HISTORY_FIELDS = ("time", "status", "annSongId", "title", "artist", "anime", "file", "message")
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -24,6 +27,9 @@ STATIC_FILES = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 MAX_REQUEST_SIZE = 16384
+MAX_SAVED_CHOICES = 500
+# Segnaposto di index.html sostituito con le impostazioni salvate, lette dalla pagina all'avvio.
+SETTINGS_MARKER = b'<script id="saved-settings" type="application/json">{}</script>'
 PRIVATE_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 # Nomi host aggiuntivi (es. il dominio pubblicato tramite reverse proxy), separati da virgole.
 ALLOWED_HOSTS = frozenset(
@@ -40,6 +46,74 @@ def song_summary(song):
             "artist": song.get("songArtist") or "",
             "source": "Audio" if song.get("audio") else "Video" if song.get("HQ") or song.get("MQ") else "",
             "details": song}
+
+
+def clean_setting(body):
+    """Controlla una modifica delle impostazioni web e restituisce (chiave, valore da salvare)."""
+    key, value = body.get("key"), body.get("value")
+    if key == "options":
+        if not isinstance(value, dict):
+            raise ValueError("Opzioni non valide.")
+        validate_options(value.get("format"), value.get("template"))
+        if value.get("language") not in ("EN", "JP"):
+            raise ValueError("Lingua del nome anime non valida.")
+        return key, {name: value[name] for name in ("format", "template", "language")}
+    if key in ("columns", "columnOrder"):
+        if (not isinstance(value, list) or len(value) > 50 or len(set(map(str, value))) != len(value)
+                or any(not isinstance(item, str) or not 0 < len(item) <= 40 for item in value)):
+            raise ValueError("Elenco delle colonne non valido.")
+        return key, value
+    if key == "anisonChoice":
+        song_id = body.get("id")
+        candidate = value.get("candidate") if isinstance(value, dict) else None
+        if (type(song_id) is not int
+                or not (value == {"none": True} or (isinstance(candidate, dict) and len(value) == 1
+                                                     and type(candidate.get("id")) is int))):
+            raise ValueError("Scelta del brano non valida.")
+        return key, (song_id, value)
+    raise ValueError("Impostazione sconosciuta.")
+
+
+class WebSettings:
+    """Impostazioni dell'interfaccia web in un file JSON sul server, uguali per tutti i browser."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+
+    def _load(self):
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (ValueError, UnicodeError):
+            # Un file danneggiato viene conservato a parte invece di essere sovrascritto.
+            self.path.replace(self.path.with_name(self.path.name + ".danneggiato"))
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def values(self):
+        with self.lock:
+            return self._load()
+
+    def update(self, key, value):
+        with self.lock:
+            data = self._load()
+            if key == "anisonChoice":
+                # Una scelta alla volta (le richieste sono limitate a 16 KB); restano le ultime 500.
+                song_id, choice = value
+                choices = [item for item in data.get("anisonChoices", [])
+                           if isinstance(item, list) and len(item) == 2 and item[0] != song_id]
+                data["anisonChoices"] = (choices + [[song_id, choice]])[-MAX_SAVED_CHOICES:]
+            else:
+                data[key] = value
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_name(self.path.name + ".tmp")
+            temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            os.replace(temp, self.path)
+
+
+SETTINGS = WebSettings(CONFIG_DIR / "impostazioni-web.json")
 
 
 def same_origin(origin, host):
@@ -94,6 +168,15 @@ class Handler(BaseHTTPRequestHandler):
             logging.exception("Impossibile leggere la risorsa %s", filename)
             self.send_json(500, {"error": "Impossibile caricare la pagina."})
             return
+        if filename == "index.html":
+            try:
+                settings = SETTINGS.values()
+            except OSError:
+                logging.exception("Impossibile leggere le impostazioni salvate")
+                settings = {}
+            # "<" è codificato perché il JSON finisce dentro un tag <script>.
+            payload = json.dumps(settings, ensure_ascii=False).replace("<", r"\u003c").encode("utf-8")
+            data = data.replace(SETTINGS_MARKER, SETTINGS_MARKER.replace(b"{}", payload))
         self.send_data(200, data, content_type)
 
     def do_POST(self):
@@ -144,6 +227,9 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/history/clear":
                 HISTORY.clear()
                 self.send_json(200, {"ok": True})
+            elif self.path == "/api/settings":
+                SETTINGS.update(*clean_setting(body))
+                self.send_json(200, {"ok": True})
             elif self.path == "/api/options/validate":
                 validate_options(body.get("format"), body.get("template"))
                 self.send_json(200, {"ok": True})
@@ -185,7 +271,8 @@ def main():
         raise SystemExit(f"La cartella dei download non esiste: {DOWNLOAD_DIR}")
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    print(f"Server in ascolto sulla porta {port}; download in {DOWNLOAD_DIR}", flush=True)
+    print(f"Server in ascolto sulla porta {port}; download in {DOWNLOAD_DIR}, impostazioni in {CONFIG_DIR}",
+          flush=True)
     server.serve_forever()
 
 
