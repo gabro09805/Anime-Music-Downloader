@@ -213,6 +213,34 @@ class MatchTests(unittest.TestCase):
         self.assertEqual([song["annSongId"] for _, song in result], [9, 10])
         self.assertEqual([call.args[1] for call in mocked.call_args_list], ["Titolo", "Artista", "Anime"])
 
+    def test_translated_title_matched_by_anime_artist_and_type(self):
+        anime = "Cosmic Princess Kaguya!"
+        right = {"annSongId": 1, "songName": "UsaHoshi Furu Umi", "songArtist": "Saori Hayami", "animeENName": anime,
+                 "songType": "Insert Song", "songComposer": "Aqu3ra"}
+        other = {"annSongId": 2, "songName": "Remember", "songArtist": "Saori Hayami", "animeENName": anime,
+                 "songType": "Insert Song", "songComposer": "yuigot"}
+        opening = {"annSongId": 3, "songName": "Ex-Otogibanashi", "songArtist": "Saori Hayami", "animeENName": anime,
+                   "songType": "Opening 1", "songComposer": "Aqu3ra"}
+        rows = {("Cosmic Princess Kaguya!", "Anime"): [other, opening, right]}
+        artist = "Aqu3ra feat. Yachiyo Runami (CV.Saori Hayami)"
+        with patch.object(anison_service, "search_songs", side_effect=lambda q, c: rows.get((q, c), [])) as search:
+            result = anison_service.match_song("Starry Sea", artist, anime, "Insert")
+        self.assertEqual(result[0][1]["annSongId"], 1)
+        self.assertGreaterEqual(result[0][0], anison_service.MATCH_THRESHOLD)
+        self.assertLess(result[1][0], anison_service.MATCH_THRESHOLD)
+        self.assertEqual([call.args for call in search.call_args_list],
+                         [("Starry Sea", "Titolo"), ("Aqu3ra", "Artista"), (anime, "Anime"), ("Saori Hayami", "Artista")])
+        self.assertEqual(anison_service.voice_actors(artist), ["Saori Hayami"])
+        self.assertEqual(anison_service.artist_names(artist), ["Aqu3ra", "Yachiyo Runami", "Saori Hayami"])
+
+    def test_translated_title_ambiguous_without_distinct_artist(self):
+        anime = "Cosmic Princess Kaguya!"
+        rows = [{"annSongId": n, "songName": name, "songArtist": "Saori Hayami", "animeENName": anime,
+                 "songType": "Insert Song"} for n, name in ((1, "UsaHoshi Furu Umi"), (2, "Remember"))]
+        with patch.object(anison_service, "search_songs", side_effect=lambda q, c: rows if c == "Anime" else []):
+            result = anison_service.match_song("Starry Sea", "Saori Hayami", anime, "Insert")
+        self.assertTrue(all(score < anison_service.MATCH_THRESHOLD for score, _ in result))
+
     def test_invalid_input(self):
         for args in (("",), (None,), ("x" * 501,), ("Title", 3)):
             with self.assertRaises(ValueError):

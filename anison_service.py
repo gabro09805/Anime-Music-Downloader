@@ -344,14 +344,68 @@ def main_artist(artist):
     return clean(first) or clean(artist or "")
 
 
+def artist_names(artist):
+    """Singoli nomi di un campo artista: interpreti, featuring, membri e doppiatori (CV)."""
+    parts = re.split(r"\s*(?:[,、/\[\]()（）]|\bfeat\.?|\bft\.|\bx\b|&)\s*", artist or "", flags=re.I)
+    names = []
+    for part in parts:
+        part = clean(re.sub(r"^(?:CV|VO)\s*[.:：]?\s*", "", part, flags=re.I))
+        if part and part not in names:
+            names.append(part)
+    return names
+
+
+def voice_actors(artist):
+    """Doppiatori indicati come "(CV.Nome)": su AnisongDB sono spesso loro gli artisti del brano."""
+    return [clean(name) for name in re.findall(r"\b(?:CV|VO)\s*[.:：]\s*([^)\]）,、]+)", artist or "", flags=re.I)]
+
+
+SAME_NAME = 0.85
+
+
+def artist_match(artist, song):
+    """Somiglianza dell'artista (0-1) e quanti nomi dell'artista compaiono tra interpreti, compositore e arrangiatore.
+
+    Su anison.online il produttore precede spesso il cantante ("Aqu3ra feat. Personaggio (CV.Doppiatore)"),
+    mentre AnisongDB lo indica come compositore: si confronta quindi ogni nome singolarmente.
+    """
+    if not artist:
+        return 0.0, 0
+    performer = song.get("songArtist") or ""
+    best = similarity(artist, performer)
+    fields = [(name, 1.0) for name in artist_names(performer)]
+    for key in ("songComposer", "songArranger"):
+        fields += [(name, 0.9) for name in artist_names(song.get(key) if isinstance(song.get(key), str) else "")]
+    found = 0
+    for own in artist_names(artist):
+        score = max((weight * similarity(own, name) for name, weight in fields), default=0.0)
+        best = max(best, score)
+        found += score >= SAME_NAME * 0.9  # un compositore identico (0.9) conta come nome trovato
+    return best, found
+
+
+def anime_similarity(anime, song):
+    if not anime:
+        return 0.0
+    names = [song.get("animeENName"), song.get("animeJPName"), *(song.get("animeAltName") or [])]
+    return max((similarity(anime, name) for name in names if isinstance(name, str)), default=0.0)
+
+
 TYPE_PREFIXES = {"opening": "opening", "ending": "ending", "insert": "insert"}
+
+
+def same_type(song, song_type):
+    """True/False se il tipo di anison.online è confrontabile con quello di AnisongDB, altrimenti None."""
+    prefix = TYPE_PREFIXES.get((song_type or "").lower())
+    if not prefix:
+        return None
+    return str(song.get("songType") or "").lower().startswith(prefix)
 
 
 def match_score(song, title, artist, anime, song_type):
     title_score = similarity(title, song.get("songName") or "")
-    artist_score = similarity(artist, song.get("songArtist") or "") if artist else 0.0
-    names = [song.get("animeENName"), song.get("animeJPName"), *(song.get("animeAltName") or [])]
-    anime_score = max((similarity(anime, name) for name in names if isinstance(name, str)), default=0.0) if anime else 0.0
+    artist_score = artist_match(artist, song)[0]
+    anime_score = anime_similarity(anime, song)
     if anime and artist:
         score = 0.6 * title_score + 0.25 * artist_score + 0.15 * anime_score
     elif artist:
@@ -360,12 +414,36 @@ def match_score(song, title, artist, anime, song_type):
         score = 0.75 * title_score + 0.25 * anime_score
     else:
         score = title_score
-    prefix = TYPE_PREFIXES.get((song_type or "").lower())
-    if prefix and str(song.get("songType") or "").lower().startswith(prefix):
+    if same_type(song, song_type):
         score += 0.04
     if song.get("audio") or song.get("HQ") or song.get("MQ"):
         score += 0.01
     return min(score, 1.0)
+
+
+def title_free_match(candidates, artist, anime, song_type):
+    """Promuove il brano riconoscibile senza titolo, che può essere tradotto (Starry Sea / UsaHoshi Furu Umi).
+
+    Vale solo se un'unica traccia dello stesso anime e dello stesso tipo ha più nomi dell'artista in comune
+    di tutte le altre. Se il tipo è noto la traccia viene scelta in automatico, altrimenti resta appena
+    sotto la soglia e va in cima alla scelta manuale.
+    """
+    if not artist or not anime:
+        return
+    found = []
+    for song_id, (score, song) in candidates.items():
+        if same_type(song, song_type) is False or anime_similarity(anime, song) < SAME_NAME:
+            continue
+        artist_score, names = artist_match(artist, song)
+        if artist_score >= SAME_NAME:
+            found.append((names, song_id))
+    found.sort(reverse=True)
+    if not found or (len(found) > 1 and found[0][0] == found[1][0]):
+        return
+    song_id = found[0][1]
+    score, song = candidates[song_id]
+    target = MATCH_THRESHOLD + 0.05 if same_type(song, song_type) else MATCH_THRESHOLD - 0.01
+    candidates[song_id] = (max(score, target), song)
 
 
 def match_song(title, artist="", anime="", song_type=""):
@@ -400,11 +478,20 @@ def match_song(title, artist="", anime="", song_type=""):
             errors.append(exc)
 
     attempt(strip_brackets(title) or title, "Titolo")
+    searched = set()
     if best() < 0.85 and artist:
+        searched.add(normalize(main_artist(artist)))
         attempt(main_artist(artist), "Artista")
-    if best() < 0.6 and anime:
+    if best() < MATCH_THRESHOLD and anime:
         attempt(strip_brackets(anime) or anime, "Anime")
+    if best() < MATCH_THRESHOLD:
+        # Il cantante vero è spesso il doppiatore tra parentesi ("Personaggio (CV.Doppiatore)").
+        actor = next((name for name in voice_actors(artist) if normalize(name) not in searched), "")
+        if actor:
+            attempt(actor, "Artista")
     if not candidates and errors:
         raise errors[-1]
+    if best() < MATCH_THRESHOLD:
+        title_free_match(candidates, artist, anime, song_type)
     ranked = sorted(candidates.values(), key=lambda item: item[0], reverse=True)[:MAX_CANDIDATES]
     return [(round(score, 3), song) for score, song in ranked]
