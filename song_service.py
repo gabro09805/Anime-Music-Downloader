@@ -249,10 +249,24 @@ def anime_name(song, language="EN"):
     return song.get("animeENName") or song.get("animeJPName")
 
 
-def song_metadata(song, language="EN"):
+# Contenuto del tag del titolo: solo il nome del brano oppure "Anime - Brano".
+TITLE_TAGS = ("song", "anime-song")
+
+
+def validate_title_tag(title_tag):
+    if not isinstance(title_tag, str) or title_tag not in TITLE_TAGS:
+        raise ValueError("Contenuto del titolo nei metadati non valido.")
+
+
+def song_metadata(song, language="EN", title_tag="song"):
     """Tag da scrivere nel file (chiavi nel formato di FFmpeg); i valori vuoti vengono omessi."""
     def text(value):
         return str(value).strip() if value is not None else ""
+
+    validate_title_tag(title_tag)
+    title = text(song.get("songName"))
+    if title_tag == "anime-song":
+        title = " - ".join(part for part in (text(anime_name(song, language)), title) if part)
 
     arranger = text(song.get("songArranger"))
     comment = " - ".join(part for part in (
@@ -260,7 +274,7 @@ def song_metadata(song, language="EN"):
         f"Arrangiamento: {arranger}" if arranger else "",
     ) if part)
     tags = {
-        "title": text(song.get("songName")),
+        "title": title,
         "artist": text(song.get("songArtist")),
         "album": text(anime_name(song, language)),
         "composer": text(song.get("songComposer")),
@@ -378,8 +392,10 @@ def copy_from_mirrors(urls, output):
     raise RuntimeError("Download non riuscito da tutti i server: " + "; ".join(errors))
 
 
-def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLATE, language="EN", row_number=None):
+def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLATE, language="EN", row_number=None,
+                  title_tag="song"):
     validate_options(output_format, template)
+    validate_title_tag(title_tag)
     directory = Path(directory)
     if not directory.is_dir():
         raise ValueError("La cartella di destinazione non esiste.")
@@ -390,7 +406,7 @@ def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLAT
     sources = media_urls(audio or video)
     source = sources[0]
     name = filename_for_song(song, template, language, row_number)
-    tags = song_metadata(song, language)
+    tags = song_metadata(song, language, title_tag)
     original_extension = Path(urlparse(source).path).suffix.lower() if audio else ""
     if audio and original_extension not in {".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac", ".aac"}:
         raise ValueError("Formato audio non riconosciuto.")
@@ -521,13 +537,13 @@ class DownloadHistory:
         return None
 
 
-def download_with_history(history, song, directory, *args):
+def download_with_history(history, song, directory, *args, **kwargs):
     """Scarica la traccia saltando i duplicati e registra sempre l'esito nella cronologia."""
     try:
         previous = history.downloaded_file(song)
         if previous is not None:
             raise AlreadyDownloaded(previous, f"Già scaricata come {previous.name}.")
-        path = download_song(song, directory, *args)
+        path = download_song(song, directory, *args, **kwargs)
     except AlreadyDownloaded as exc:
         return history.add(song, STATUS_SKIPPED, exc.path, str(exc))
     except Exception as exc:

@@ -126,7 +126,7 @@ Se la traccia ha un file audio viene scaricato quello; il video si usa solo quan
 
 Il programma controlla da solo il formato del file di origine: se è già nel formato scelto viene copiato senza conversione, altrimenti (ad esempio per le tracce disponibili solo come video) l'audio viene convertito tramite FFmpeg (incluso nel container), con una possibile ricodifica con perdita di qualità.
 
-Nei file MP3 e AAC vengono scritti i metadati letti dai lettori musicali: titolo, artista, album (il nome dell'anime, nella lingua EN/JP scelta), compositore, anno, genere "Anime" e un commento con tipo di brano, stagione e arrangiatore. Eventuali tag già presenti nel file originale vengono sostituiti.
+Nei file MP3 e AAC vengono scritti i metadati letti dai lettori musicali: titolo (solo il nome del brano oppure `Nome anime - Nome brano`, secondo l'opzione **Titolo nei metadati**), artista, album (il nome dell'anime, nella lingua EN/JP scelta), compositore, anno, genere "Anime" e un commento con tipo di brano, stagione e arrangiatore. Eventuali tag già presenti nel file originale vengono sostituiti.
 Le opzioni web sono salvate sul server nel file `impostazioni-web.json` della cartella delle impostazioni (`config` con Docker, la cartella dei download se avvii `web_app.py` senza `CONFIG_DIR`), insieme a colonne e scelte di anison.online, quindi valgono da ogni browser; i valori salvati nel browser dalle versioni precedenti vengono trasferiti al primo caricamento della pagina. La scheda aperta e la fonte di anison.online restano invece ricordate dal singolo browser; nella GUI desktop sono salvate in `.anime-music-downloader/impostazioni.json` nella cartella utente, insieme a colonne, cartella di destinazione e ultima scheda usata.
 
 ### Duplicati e cronologia
@@ -151,6 +151,6 @@ Servono Python 3 con Tkinter e una connessione a Internet. FFmpeg nel `PATH` è 
 - pulsante **Colonne** per scegliere e riordinare le colonne; clic sull'intestazione per ordinare;
 - doppio clic su una riga per i **dettagli della traccia** (crediti, collegamenti ad ANN, MAL, AniDB, AniList, Kitsu e ai file); con il tasto destro si apre l'audio nel browser per ascoltarlo;
 - scheda **anison.online** con classifiche, stagioni, ricerca di brani o anime, novità e link incollati, **Carica altri risultati**, selezione dei primi N brani, **Trova su AnisongDB** e download; con doppio clic su un brano si sceglie tra i candidati o si cerca a mano la traccia. Le scelte fatte a mano sono salvate in `.anime-music-downloader/scelte-anison.json`;
-- **Opzioni** con formato, modello del nome file e lingua EN/JP del nome dell'anime; **Cronologia** filtrabile per esito.
+- **Opzioni** con formato, modello del nome file, lingua EN/JP del nome dell'anime e contenuto del titolo nei metadati; **Cronologia** filtrabile per esito.
 
 I file vengono salvati nella cartella indicata in fondo alla finestra.

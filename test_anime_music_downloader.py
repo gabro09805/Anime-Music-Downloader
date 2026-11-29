@@ -186,6 +186,14 @@ class DownloadTests(unittest.TestCase):
             app.download_song(song, tmp, "aac")
             self.assertIn("-write_id3v2", run.call_args.args[0])
 
+    def test_title_tag_can_include_anime_name(self):
+        song = {"songName": "Song", "animeENName": "Show", "animeJPName": "Shō"}
+        self.assertEqual(app.song_metadata(song)["title"], "Song")
+        self.assertEqual(app.song_metadata(song, "JP", "anime-song")["title"], "Shō - Song")
+        self.assertEqual(app.song_metadata({"songName": "Song"}, "EN", "anime-song")["title"], "Song")
+        with self.assertRaises(ValueError):
+            app.song_metadata(song, "EN", "altro")
+
     def test_european_server_first_and_fallback(self):
         self.assertEqual(app.media_url("a.mp3"), "https://eudist.animemusicquiz.com/a.mp3")
         song = {"audio": "a.mp3", "songArtist": "Artist", "songName": "Song"}

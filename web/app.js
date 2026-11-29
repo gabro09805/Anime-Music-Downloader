@@ -16,11 +16,12 @@ const optionsForm = document.querySelector("#options-form");
 const outputFormat = document.querySelector("#output-format");
 const filenameTemplate = document.querySelector("#filename-template");
 const animeLanguage = document.querySelector("#anime-language");
+const titleTag = document.querySelector("#title-tag");
 const optionsError = document.querySelector("#options-error");
 const saveOptions = document.querySelector("#save-options");
 const cancelOptions = document.querySelector("#cancel-options");
 const storageKey = "animeMusicOutputOptions";
-let options = {format: "mp3", template: "{Artist} - {Song Name}", language: "EN"};
+let options = {format: "mp3", template: "{Artist} - {Song Name}", language: "EN", titleTag: "song"};
 let busy = false;
 // Funzioni chiamate a ogni cambio di stato occupato (usate anche dalla scheda anison.online).
 const busyListeners = [];
@@ -430,7 +431,8 @@ try {
         !["mp3", "aac"].includes(parsed.format)) {
       throw new Error("Impostazioni salvate non valide.");
     }
-    options = {format: parsed.format, template: parsed.template, language: parsed.language === "JP" ? "JP" : "EN"};
+    options = {format: parsed.format, template: parsed.template, language: parsed.language === "JP" ? "JP" : "EN",
+               titleTag: parsed.titleTag === "anime-song" ? "anime-song" : "song"};
     if (legacy) migrateSetting("options", storageKey, options);
   }
 } catch (error) {
@@ -441,6 +443,7 @@ function openOptions() {
   outputFormat.value = options.format;
   filenameTemplate.value = options.template;
   animeLanguage.value = options.language;
+  titleTag.value = options.titleTag;
   optionsError.textContent = "";
   optionsDialog.showModal();
 }
@@ -452,7 +455,8 @@ optionsDialog.addEventListener("cancel", event => {
 });
 optionsForm.addEventListener("submit", async event => {
   event.preventDefault();
-  const next = {format: outputFormat.value, template: filenameTemplate.value, language: animeLanguage.value};
+  const next = {format: outputFormat.value, template: filenameTemplate.value, language: animeLanguage.value,
+                titleTag: titleTag.value};
   saveOptions.disabled = true;
   cancelOptions.disabled = true;
   optionsError.textContent = "";
