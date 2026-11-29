@@ -17,11 +17,12 @@ const outputFormat = document.querySelector("#output-format");
 const filenameTemplate = document.querySelector("#filename-template");
 const animeLanguage = document.querySelector("#anime-language");
 const titleTag = document.querySelector("#title-tag");
+const coverArt = document.querySelector("#cover-art");
 const optionsError = document.querySelector("#options-error");
 const saveOptions = document.querySelector("#save-options");
 const cancelOptions = document.querySelector("#cancel-options");
 const storageKey = "animeMusicOutputOptions";
-let options = {format: "mp3", template: "{Artist} - {Song Name}", language: "EN", titleTag: "song"};
+let options = {format: "mp3", template: "{Artist} - {Song Name}", language: "EN", titleTag: "song", cover: true};
 let busy = false;
 // Funzioni chiamate a ogni cambio di stato occupato (usate anche dalla scheda anison.online).
 const busyListeners = [];
@@ -432,7 +433,7 @@ try {
       throw new Error("Impostazioni salvate non valide.");
     }
     options = {format: parsed.format, template: parsed.template, language: parsed.language === "JP" ? "JP" : "EN",
-               titleTag: parsed.titleTag === "anime-song" ? "anime-song" : "song"};
+               titleTag: parsed.titleTag === "anime-song" ? "anime-song" : "song", cover: parsed.cover !== false};
     if (legacy) migrateSetting("options", storageKey, options);
   }
 } catch (error) {
@@ -444,6 +445,7 @@ function openOptions() {
   filenameTemplate.value = options.template;
   animeLanguage.value = options.language;
   titleTag.value = options.titleTag;
+  coverArt.checked = options.cover;
   optionsError.textContent = "";
   optionsDialog.showModal();
 }
@@ -456,7 +458,7 @@ optionsDialog.addEventListener("cancel", event => {
 optionsForm.addEventListener("submit", async event => {
   event.preventDefault();
   const next = {format: outputFormat.value, template: filenameTemplate.value, language: animeLanguage.value,
-                titleTag: titleTag.value};
+                titleTag: titleTag.value, cover: coverArt.checked};
   saveOptions.disabled = true;
   cancelOptions.disabled = true;
   optionsError.textContent = "";

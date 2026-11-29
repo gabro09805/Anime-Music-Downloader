@@ -186,6 +186,73 @@ class DownloadTests(unittest.TestCase):
             app.download_song(song, tmp, "aac")
             self.assertIn("-write_id3v2", run.call_args.args[0])
 
+    def test_fetch_cover_tries_linked_sites_in_order_and_caches(self):
+        app._cover_cache.clear()
+        song = {"linked_ids": {"anilist": 1, "myanimelist": 2, "kitsu": 3, "anidb": None}}
+        self.assertEqual(app.cover_sources(song), [("anilist", 1), ("myanimelist", 2), ("kitsu", 3)])
+        calls = []
+
+        def get_json(url, body=None):
+            calls.append((url, body and body["variables"]))
+            if url == app.ANILIST_API:
+                raise app.URLError("rate limit")
+            return {"data": {"attributes": {"posterImage": {"large": "https://media.kitsu.app/p/large.jpg"}}}}
+
+        cover = (b"\xff\xd8\xffimg", "image/jpeg")
+        with patch.object(app, "_get_json", side_effect=get_json), \
+             patch.object(app, "download_image", return_value=cover) as image:
+            self.assertEqual(app.fetch_cover(song), cover)
+            self.assertEqual(app.fetch_cover(song), cover)
+        image.assert_called_once_with("https://media.kitsu.app/p/large.jpg")
+        self.assertEqual(calls, [(app.ANILIST_API, {"id": 1}), (app.ANILIST_API, {"mal": 2}),
+                                 (app.KITSU_API + "3", None)])
+        # Senza collegamenti o con errori su tutti i siti la copertina manca, ma non è un errore.
+        self.assertIsNone(app.fetch_cover({"linked_ids": {"anidb": 5}}))
+        with patch.object(app, "_get_json", side_effect=OSError("offline")):
+            self.assertIsNone(app.fetch_cover({"linked_ids": {"anilist": 9}}))
+        self.assertNotIn(("anilist", 9), app._cover_cache)
+
+    def test_download_image_checks_host_and_format(self):
+        for url in ("http://s4.anilist.co/a.jpg", "https://evil.example/a.jpg", "https://anilist.co.evil.com/a.jpg",
+                    "https://user:pw@s4.anilist.co/a.jpg", None):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                app.download_image(url)
+        for data, mime in ((b"\x89PNG\r\n\x1a\nxx", "image/png"), (b"\xff\xd8\xffxx", "image/jpeg"), (b"<html>", None)):
+            with self.subTest(mime=mime), patch.object(app, "urlopen", return_value=io.BytesIO(data)):
+                if mime:
+                    self.assertEqual(app.download_image("https://s4.anilist.co/a"), (data, mime))
+                else:
+                    with self.assertRaises(ValueError):
+                        app.download_image("https://s4.anilist.co/a")
+
+    def test_cover_is_embedded_in_mp3_and_converted_aac(self):
+        song = {"audio": "file.mp3", "songArtist": "Artist", "songName": "Song"}
+        cover = (b"\xff\xd8\xffimage", "image/jpeg")
+        apic = b"\x00image/jpeg\x00\x03\x00" + cover[0]
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(app, "fetch_cover", return_value=cover) as fetch, \
+             patch.object(app, "copy_media", side_effect=lambda url, out: out.write(b"audio")), \
+             patch.object(app.shutil, "which", return_value="ffmpeg"), \
+             patch.object(app.subprocess, "run") as run:
+            data = app.download_song(song, tmp).read_bytes()
+            self.assertIn(b"APIC" + len(apic).to_bytes(4, "big") + b"\x00\x00" + apic, data)
+            self.assertTrue(data.endswith(b"audio"))
+
+            def ffmpeg(args, **_):
+                Path(args[-1]).write_bytes(b"adts")  # L'ultimo argomento è il file di uscita.
+                return run.return_value
+            run.side_effect = ffmpeg
+            run.return_value.returncode = 0
+            data = app.download_song(song, tmp, "aac").read_bytes()
+            self.assertTrue(data.startswith(b"ID3") and data.endswith(b"adts"))
+            self.assertIn(apic, data)
+            fetch.reset_mock()
+            data = app.download_song(song, tmp, "mp3", "{Song Name}", cover=False).read_bytes()
+            fetch.assert_not_called()
+            self.assertNotIn(b"APIC", data)
+            with self.assertRaises(ValueError):
+                app.download_song(song, tmp, "mp3", "{Artist}", cover="si")
+
     def test_title_tag_can_include_anime_name(self):
         song = {"songName": "Song", "animeENName": "Show", "animeJPName": "Shō"}
         self.assertEqual(app.song_metadata(song)["title"], "Song")

@@ -388,6 +388,7 @@ class Application(tk.Tk):
         self.choices = ChoiceStore(CHOICES_FILE)
         self.output_format, self.filename_template, self.language = self.settings.options()
         self.title_tag = self.settings.title_tag()
+        self.cover = self.settings.get("cover", True)
         self.column_order, self.visible_columns = self.settings.columns()
         self.directory = tk.StringVar(value=self.settings.get("directory", str(Path.home() / "Downloads")))
         self.busy = False
@@ -854,7 +855,7 @@ class Application(tk.Tk):
             return
         unavailable = len(selected) - len(available)
         settings = (self.output_format, self.filename_template, self.language)
-        title_tag = self.title_tag
+        title_tag, cover = self.title_tag, self.cover
 
         def work():
             errors = []
@@ -864,7 +865,7 @@ class Application(tk.Tk):
                 self.ui(self.start_progress, self.search_status, f"Download {index}/{len(available)}: {title}")
                 try:
                     entry = download_with_history(self.history, song, directory, *settings, number,
-                                                  title_tag=title_tag)
+                                                  title_tag=title_tag, cover=cover)
                     if entry["status"] == STATUS_SKIPPED:
                         skipped += 1
                     else:
@@ -910,6 +911,9 @@ class Application(tk.Tk):
         ttk.Label(frame, text="Titolo nei metadati").pack(anchor="w")
         ttk.Combobox(frame, textvariable=title_tag, values=list(TITLE_TAG_LABELS),
                      state="readonly").pack(fill="x", pady=(4, 12))
+        cover = tk.BooleanVar(value=self.cover)
+        ttk.Checkbutton(frame, text="Copertina dell'anime nei metadati (da AniList o Kitsu)",
+                        variable=cover).pack(anchor="w", pady=(0, 12))
         ttk.Label(frame, text="Segnaposto disponibili (stessi nomi delle colonne): "
                   + ", ".join("{" + name + "}" for name in TEMPLATE_COLUMNS) + ".",
                   wraplength=460).pack(anchor="w")
@@ -928,8 +932,9 @@ class Application(tk.Tk):
             changed = LANGUAGES[language.get()] != self.language
             self.language = LANGUAGES[language.get()]
             self.title_tag = TITLE_TAG_LABELS[title_tag.get()]
+            self.cover = cover.get()
             self.save_settings(format=self.output_format, template=self.filename_template, language=self.language,
-                               title_tag=self.title_tag)
+                               title_tag=self.title_tag, cover=self.cover)
             if changed:
                 self.refresh_anime_names()
             dialog.destroy()
@@ -1581,7 +1586,7 @@ class Application(tk.Tk):
         if directory is None:
             return
         settings = (self.output_format, self.filename_template, self.language)
-        title_tag = self.title_tag
+        title_tag, cover = self.title_tag, self.cover
 
         def work():
             self.stop_matching.clear()
@@ -1610,7 +1615,7 @@ class Application(tk.Tk):
                             self.history.add(song, STATUS_FAILED, message=str(exc))
                             raise
                     entry = download_with_history(self.history, song, directory, *settings, state["number"],
-                                                  title_tag=title_tag)
+                                                  title_tag=title_tag, cover=cover)
                     self.ui(self.anison_table.selection_remove, state["iid"])
                     counts["skipped" if entry["status"] == STATUS_SKIPPED else "completed"] += 1
                 except Exception as exc:

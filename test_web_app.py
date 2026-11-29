@@ -97,7 +97,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data), {"status": "scaricato", "filename": "song.mp3", "message": ""})
         get_song.assert_called_once_with(3)
-        download.assert_called_once_with(song, Path(tmp), "mp3", "{Artist} - {Song Name}", "EN", None, "song")
+        download.assert_called_once_with(song, Path(tmp), "mp3", "{Artist} - {Song Name}", "EN", None, "song", True)
 
     def test_options_validation_and_download(self):
         options = {"format": "aac", "template": "{anime} - {titolo}"}
@@ -108,7 +108,7 @@ class WebTests(unittest.TestCase):
             status, data = self.post("/api/download", {"id": 3, **options})
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(data)["filename"], "output.aac")
-            download.assert_called_once_with({"annSongId": 3}, web_app.DOWNLOAD_DIR, "aac", options["template"], "EN", None, "song")
+            download.assert_called_once_with({"annSongId": 3}, web_app.DOWNLOAD_DIR, "aac", options["template"], "EN", None, "song", True)
             lookup.reset_mock()
             status, data = self.post("/api/download", {"id": 3, "format": "wav", "template": "{titolo}"})
             self.assertEqual(status, 400)
@@ -135,7 +135,8 @@ class WebTests(unittest.TestCase):
         embedded = page_settings()
         self.assertNotIn("</script>", embedded)
         self.assertEqual(json.loads(embedded), {
-            "options": {"format": "aac", "template": "{Anime} - {Song Name}", "language": "JP", "titleTag": "song"},
+            "options": {"format": "aac", "template": "{Anime} - {Song Name}", "language": "JP", "titleTag": "song",
+                        "cover": True},
             "columns": ["anime", "title"], "columnOrder": ["title", "anime"],
             "anisonChoices": [[2, {"candidate": candidate}], [1, {"candidate": {"id": 8}}]],
         })
@@ -146,6 +147,8 @@ class WebTests(unittest.TestCase):
                      {"key": "options", "value": {"format": "mp3", "template": "{Anime}", "language": "FR"}},
                      {"key": "options", "value": {"format": "mp3", "template": "{Anime}", "language": "EN",
                                                   "titleTag": "anime"}},
+                     {"key": "options", "value": {"format": "mp3", "template": "{Anime}", "language": "EN",
+                                                  "cover": "si"}},
                      {"key": "columns", "value": ["anime", "anime"]}, {"key": "columnOrder", "value": "anime"},
                      {"key": "anisonChoice", "id": True, "value": {"none": True}},
                      {"key": "anisonChoice", "id": 3, "value": {"none": True, "candidate": {"id": 1}}},
@@ -162,15 +165,16 @@ class WebTests(unittest.TestCase):
              patch.object(song_service, "download_song", return_value=Path("output.mp3")) as download:
             status, _ = self.post("/api/download", {
                 "id": 3, "format": "mp3", "template": "{Row Number} - {Anime}", "language": "JP", "row_number": 12,
-                "titleTag": "anime-song"
+                "titleTag": "anime-song", "cover": False
             })
             self.assertEqual(status, 200)
             download.assert_called_once_with({"annSongId": 3}, web_app.DOWNLOAD_DIR, "mp3", "{Row Number} - {Anime}", "JP", 12,
-                                             "anime-song")
+                                             "anime-song", False)
             lookup.reset_mock()
             self.assertEqual(self.post("/api/download", {"id": 3, "language": "FR"})[0], 400)
             self.assertEqual(self.post("/api/download", {"id": 3, "row_number": True})[0], 400)
             self.assertEqual(self.post("/api/download", {"id": 3, "titleTag": "x"})[0], 400)
+            self.assertEqual(self.post("/api/download", {"id": 3, "cover": 1})[0], 400)
             lookup.assert_not_called()
 
     def test_history_records_downloads_skips_and_failures(self):

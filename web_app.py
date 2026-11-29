@@ -83,7 +83,12 @@ def clean_setting(body):
         # Le opzioni salvate prima di questa impostazione non hanno titleTag: vale "solo brano".
         title_tag = value.get("titleTag", "song")
         validate_title_tag(title_tag)
-        return key, {**{name: value[name] for name in ("format", "template", "language")}, "titleTag": title_tag}
+        # Senza l'impostazione salvata la copertina viene inserita.
+        cover = value.get("cover", True)
+        if not isinstance(cover, bool):
+            raise ValueError("Opzione della copertina non valida.")
+        return key, {**{name: value[name] for name in ("format", "template", "language")}, "titleTag": title_tag,
+                     "cover": cover}
     if key in ("columns", "columnOrder"):
         if (not isinstance(value, list) or len(value) > 50 or len(set(map(str, value))) != len(value)
                 or any(not isinstance(item, str) or not 0 < len(item) <= 40 for item in value)):
@@ -393,6 +398,9 @@ class Handler(BaseHTTPRequestHandler):
             row_number = body.get("row_number")
             title_tag = body.get("titleTag", "song")
             validate_title_tag(title_tag)
+            cover = body.get("cover", True)
+            if not isinstance(cover, bool):
+                raise ValueError("Opzione della copertina non valida.")
             if not isinstance(language, str) or language not in ("EN", "JP"):
                 raise ValueError("Lingua del nome anime non valida.")
             if row_number is not None and (type(row_number) is not int or row_number <= 0):
@@ -404,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
             HISTORY.add({"annSongId": song_id if type(song_id) is int else None}, STATUS_FAILED, message=str(exc))
             raise
         entry = download_with_history(HISTORY, song, DOWNLOAD_DIR, output_format, template, language, row_number,
-                                      title_tag)
+                                      title_tag, cover)
         self.send_json(200, {"status": entry["status"], "filename": entry["file"], "message": entry["message"]})
 
 

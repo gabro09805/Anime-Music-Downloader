@@ -289,8 +289,106 @@ def song_metadata(song, language="EN", title_tag="song"):
 ID3_FRAMES = {"title": "TIT2", "artist": "TPE1", "album": "TALB", "composer": "TCOM",
               "date": "TYER", "genre": "TCON", "comment": "COMM"}
 
+# Copertina: l'immagine dell'anime presa dai siti collegati nella colonna "Anime Lists" di AnisongDB.
+# AniList è la fonte principale e accetta anche l'ID di MyAnimeList (MAL non ha un'API pubblica senza
+# registrazione); Kitsu è la riserva. AniDB e ANN richiedono una registrazione e non vengono usati.
+ANILIST_API = "https://graphql.anilist.co"
+ANILIST_QUERY = "query($id:Int,$mal:Int){Media(id:$id,idMal:$mal,type:ANIME){coverImage{extraLarge large}}}"
+KITSU_API = "https://kitsu.app/api/edge/anime/"
+COVER_HOSTS = ("anilist.co", "kitsu.app", "kitsu.io")
+COVER_MAX_BYTES = 8 * 1024 * 1024
+COVER_CACHE_SIZE = 32
+_cover_cache = {}
+_cover_lock = threading.Lock()
 
-def id3_tag(tags):
+
+def _get_json(url, body=None):
+    # Kitsu usa JSON:API e rifiuta (HTTP 406) le richieste che accettano solo application/json.
+    request = Request(url, data=json.dumps(body).encode("utf-8") if body is not None else None,
+                      headers={"User-Agent": HEADERS["User-Agent"],
+                               "Accept": "application/vnd.api+json, application/json",
+                               **({"Content-Type": "application/json"} if body is not None else {})},
+                      method="POST" if body is not None else "GET")
+    with urlopen(request, timeout=15) as response:
+        return json.load(response)
+
+
+def _dig(data, *keys):
+    for key in keys:
+        data = data.get(key) if isinstance(data, dict) else None
+    return data
+
+
+def cover_url(source, anime_id):
+    """URL dell'immagine dell'anime secondo il sito indicato, oppure None."""
+    if source in ("anilist", "myanimelist"):
+        variables = {"id": anime_id} if source == "anilist" else {"mal": anime_id}
+        cover = _dig(_get_json(ANILIST_API, {"query": ANILIST_QUERY, "variables": variables}),
+                     "data", "Media", "coverImage")
+        return _dig(cover, "extraLarge") or _dig(cover, "large")
+    if source == "kitsu":
+        poster = _dig(_get_json(KITSU_API + str(anime_id)), "data", "attributes", "posterImage")
+        return _dig(poster, "large") or _dig(poster, "original")
+    return None
+
+
+def image_type(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    return None
+
+
+def download_image(url):
+    parsed = urlparse(url) if isinstance(url, str) else None
+    host = (parsed.hostname or "").lower() if parsed else ""
+    if (not parsed or parsed.scheme != "https" or parsed.username or parsed.password
+            or not any(host == allowed or host.endswith("." + allowed) for allowed in COVER_HOSTS)):
+        raise ValueError("URL della copertina non valido.")
+    with urlopen(Request(url, headers={"User-Agent": HEADERS["User-Agent"]}), timeout=15) as response:
+        data = response.read(COVER_MAX_BYTES + 1)
+    mime = image_type(data)
+    if len(data) > COVER_MAX_BYTES or not mime:
+        raise ValueError("Copertina troppo grande o in un formato non supportato.")
+    return data, mime
+
+
+def cover_sources(song):
+    ids = song.get("linked_ids") if isinstance(song.get("linked_ids"), dict) else {}
+    valid = {name: value for name, value in ids.items() if type(value) is int and value > 0}
+    return [(name, valid[name]) for name in ("anilist", "myanimelist", "kitsu") if name in valid]
+
+
+def fetch_cover(song):
+    """Copertina dell'anime come (byte, tipo MIME), oppure None: un errore non blocca mai il download."""
+    sources = cover_sources(song)
+    if not sources:
+        return None
+    key = sources[0]
+    with _cover_lock:
+        if key in _cover_cache:
+            return _cover_cache[key]
+    cover, failed = None, False
+    for source, anime_id in sources:
+        try:
+            url = cover_url(source, anime_id)
+            if url:
+                cover = download_image(url)
+                break
+        except (HTTPError, URLError, TimeoutError, OSError, ValueError, UnicodeError):
+            failed = True
+    if cover is None and failed:
+        return None  # Errore forse temporaneo (es. limite di richieste): si riprova alla traccia successiva.
+    with _cover_lock:
+        # Le tracce dello stesso anime riusano l'immagine; anche l'assenza certa viene ricordata.
+        _cover_cache[key] = cover
+        while len(_cover_cache) > COVER_CACHE_SIZE:
+            _cover_cache.pop(next(iter(_cover_cache)))
+    return cover
+
+
+def id3_tag(tags, cover=None):
     """Tag ID3v2.3 con testo UTF-16, il formato letto da Windows e dalla maggior parte dei lettori."""
     frames = b""
     for key, value in tags.items():
@@ -302,6 +400,11 @@ def id3_tag(tags):
         data = (b"\x01eng" + "".encode("utf-16") + b"\x00\x00" + encoded if frame_id == "COMM"
                 else b"\x01" + encoded)
         frames += frame_id.encode("ascii") + len(data).to_bytes(4, "big") + b"\x00\x00" + data
+    if cover:
+        image, mime = cover
+        # APIC: codifica Latin-1, tipo MIME, tipo 3 (copertina anteriore), descrizione vuota, immagine.
+        data = b"\x00" + mime.encode("ascii") + b"\x00\x03\x00" + image
+        frames += b"APIC" + len(data).to_bytes(4, "big") + b"\x00\x00" + data
     size = len(frames)
     synchsafe = bytes((size >> shift) & 0x7F for shift in (21, 14, 7, 0))
     return b"ID3\x03\x00\x00" + synchsafe + frames
@@ -393,9 +496,11 @@ def copy_from_mirrors(urls, output):
 
 
 def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLATE, language="EN", row_number=None,
-                  title_tag="song"):
+                  title_tag="song", cover=True):
     validate_options(output_format, template)
     validate_title_tag(title_tag)
+    if not isinstance(cover, bool):
+        raise ValueError("Opzione della copertina non valida.")
     directory = Path(directory)
     if not directory.is_dir():
         raise ValueError("La cartella di destinazione non esiste.")
@@ -419,6 +524,7 @@ def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLAT
     existing = directory / f"{name}{extension}"
     if existing.exists():
         raise AlreadyDownloaded(existing, f"Esiste già il file {existing.name}.")
+    image = fetch_cover(song) if cover else None
     # Il file viene scritto come ".nome.ext.part" e prende il nome definitivo solo a download concluso,
     # così nella cartella non compare un file finale vuoto o incompleto mentre il lavoro è in corso.
     part_path, output = reserve_output(directory, f".{name}{extension}", ".part")
@@ -427,9 +533,6 @@ def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLAT
         if not needs_conversion:
             with output:
                 copy_from_mirrors(sources, output)
-            if extension == ".mp3":
-                # Il tag ID3 va all'inizio del file: il file (pochi MB) viene riscritto con i nuovi metadati.
-                part_path.write_bytes(id3_tag(tags) + strip_id3(part_path.read_bytes()))
         else:
             output.close()
             with tempfile.TemporaryDirectory(prefix="anime-music-") as tmp:
@@ -447,6 +550,10 @@ def download_song(song, directory, output_format="mp3", template=DEFAULT_TEMPLAT
                 )
                 if result.returncode:
                     raise RuntimeError(f"FFmpeg non è riuscito a estrarre l'audio: {result.stderr.strip()}")
+        if not needs_conversion or image:
+            # Il tag ID3 (con l'eventuale copertina) va all'inizio del file, sia MP3 sia AAC (ADTS): il file
+            # (pochi MB) viene riscritto. Dopo FFmpeg serve solo per la copertina, che FFmpeg non scrive in ADTS.
+            part_path.write_bytes(id3_tag(tags, image) + strip_id3(part_path.read_bytes()))
         # reserve_output crea il nome finale in modo esclusivo; poi il contenuto completo lo sostituisce.
         path, placeholder = reserve_output(directory, name, extension)
         placeholder.close()
