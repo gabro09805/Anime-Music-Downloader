@@ -184,64 +184,40 @@
     return span;
   }
 
-  // --- Abbinamenti: memoria della sessione e scelte salvate --------------------------------------
-  // I risultati della ricerca automatica restano in memoria finché la pagina è aperta; le scelte fatte
-  // a mano (menu dei candidati o ricerca manuale) sono salvate sul server e valgono in ogni browser.
-  const choicesKey = "animeMusicAnisonChoices";
-  const maxSavedChoices = 500;
+  // --- Abbinamenti: memoria della pagina ---------------------------------------------------------
+  // I risultati della ricerca automatica restano in memoria finché la pagina è aperta. Le scelte fatte
+  // a mano (menu dei candidati o ricerca manuale) valgono per la lista aperta: restano anche se si
+  // cerca di nuovo un singolo brano o si caricano altri brani, e si azzerano quando si carica una
+  // nuova lista o si ricarica la pagina.
   const matchCache = new Map();
-  let savedChoices = new Map();
-  let legacyChoices = false;
-  try {
-    const {value: saved, legacy} = savedSetting("anisonChoices", choicesKey);
-    if (Array.isArray(saved)) savedChoices = new Map(saved.filter(item =>
-      Array.isArray(item) && Number.isSafeInteger(item[0]) && item[1] && (item[1].none === true ||
-        (item[1].candidate && Number.isSafeInteger(item[1].candidate.id)))));
-    legacyChoices = legacy;
-  } catch { /* nessuna scelta salvata leggibile */ }
-  if (legacyChoices) {
-    // Le scelte rimaste nel browser passano sul server una alla volta, nello stesso ordine; se il server
-    // non risponde si riprova al prossimo caricamento.
-    (async () => {
-      let saved = 0;
-      for (const [id, value] of [...savedChoices]) {
-        try { await saveSetting("anisonChoice", value, {id}); saved++; } catch (error) { if (!saved) throw error; }
-      }
-      try { localStorage.removeItem(choicesKey); } catch { /* restano anche nel browser */ }
-    })().catch(() => { /* nessuna scelta trasferita */ });
-  }
+  const choices = new Map();
+  try { localStorage.removeItem("animeMusicAnisonChoices"); } catch { /* vecchie scelte del browser */ }
 
   function saveChoice(state) {
     const candidate = chosen(state);
-    const value = candidate ? {candidate} : {none: true};
-    savedChoices.delete(state.song.id);
-    savedChoices.set(state.song.id, value);
-    while (savedChoices.size > maxSavedChoices) savedChoices.delete(savedChoices.keys().next().value);
-    saveSetting("anisonChoice", value, {id: state.song.id}).catch(error => {
-      errors.textContent = `Impossibile salvare la scelta sul server: ${error.message}`;
-    });
+    choices.set(state.song.id, candidate ? {candidate, status: state.status} : {none: true});
   }
 
   const statusBadges = {
     attesa: ["Da cercare", "attesa"], trovata: ["Trovata", "trovata"], verificare: ["Da verificare", "verificare"],
     nessuna: ["Nessuna corrispondenza", "nessuna"], scelta: ["Scelta", "trovata"], manuale: ["Scelta manuale", "trovata"],
-    salvata: ["Scelta salvata", "trovata"], esclusa: ["Esclusa", "nessuna"],
+    esclusa: ["Esclusa", "nessuna"],
     disattivata: ["Ricerca disattivata", "disattivata"], errore: ["Ricerca non riuscita", "nessuna"]
   };
   const disabledHint = "AnisongDB ha disattivato la ricerca per titolo e artista durante le partite classificate di AMQ " +
     "e per anime non ha trovato il brano: riprova più tardi, oppure usa «Cerca» con il nome dell'anime.";
 
-  // Applica i candidati trovati, rispettando un'eventuale scelta salvata in precedenza.
+  // Applica i candidati trovati, rispettando un'eventuale scelta fatta in precedenza sulla lista aperta.
   function applyCandidates(state, candidates, threshold) {
     state.candidates = [...candidates];
     state.threshold = threshold;
-    const saved = savedChoices.get(state.song.id);
+    const saved = choices.get(state.song.id);
     if (saved?.none) {
       state.choice = null; state.status = "esclusa";
     } else if (saved) {
       let index = state.candidates.findIndex(candidate => candidate.id === saved.candidate.id);
       if (index < 0) { state.candidates.unshift(saved.candidate); index = 0; }
-      state.choice = index; state.status = "salvata";
+      state.choice = index; state.status = saved.status;
     } else {
       const best = state.candidates.findIndex(candidate => candidate.source);
       const automatic = best >= 0 && state.candidates[best].score >= threshold;
@@ -256,7 +232,7 @@
     rows.set(row, state);
     const cached = matchCache.get(song.id);
     if (cached) applyCandidates(state, cached.candidates, cached.threshold);
-    else if (savedChoices.has(song.id)) applyCandidates(state, [], 0.7);
+    else if (choices.has(song.id)) applyCandidates(state, [], 0.7);
     const td = document.createElement("td");
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
@@ -297,6 +273,9 @@
   function chosen(state) {
     return state.candidates && state.choice !== null ? state.candidates[state.choice] || null : null;
   }
+
+  // Brano con una traccia già scelta o escluso: «Trova su AnisongDB» non lo cerca di nuovo.
+  const alreadyMatched = state => chosen(state) !== null || state.status === "esclusa";
 
   function renderMatch(state) {
     const cell = state.matchCell;
@@ -507,7 +486,10 @@
     status.textContent = "Caricamento da anison.online...";
     try {
       const data = await post("/api/anison/list", request);
-      if (!append) body.replaceChildren();
+      if (!append) {
+        body.replaceChildren();
+        choices.clear();   // una nuova lista riparte dagli abbinamenti automatici
+      }
       const known = new Set(allRows().map(state => state.song.id));
       for (const song of data.songs) {
         if (known.has(song.id)) continue;
@@ -599,9 +581,17 @@
 
   matchButton.addEventListener("click", async () => {
     if (busy) return;
-    const selected = selectedRows();
-    setBusy(true);
+    // I brani con una traccia già scelta (o esclusi) non vengono cercati di nuovo.
+    const selected = selectedRows().filter(state => !alreadyMatched(state));
+    const skipped = selectedRows().length - selected.length;
+    const skippedText = skipped ? `, ${skipped} già trovati e non cercati di nuovo` : "";
     errors.textContent = "";
+    if (!selected.length) {
+      status.textContent = `Tutti i ${skipped} brani selezionati hanno già una traccia scelta o sono esclusi: ` +
+        "per cercarne uno di nuovo usa «Cerca» nella riga.";
+      return;
+    }
+    setBusy(true);
     stopRequested = false;
     stopButton.disabled = false;
     stopButton.hidden = false;
@@ -617,7 +607,7 @@
       `${states.length - found - excluded - disabled - failures.length} da verificare (usa il menu o «Cerca»), ` +
       `${excluded} esclusi, ${failures.length} non riusciti` +
       `${disabled ? `, ${disabled} con ricerca disattivata su AnisongDB (riprova più tardi)` : ""} (su ${states.length}` +
-      `${stopped ? ` cercati, ${selected.length - searched} non cercati` : ""}).`;
+      `${stopped ? ` cercati, ${selected.length - searched} non cercati` : ""}${skippedText}).`;
     errors.textContent = failures.join("\n");
     setBusy(false);
   });

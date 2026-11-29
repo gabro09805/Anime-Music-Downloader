@@ -125,20 +125,16 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.post("/api/settings", {"key": "options", "value": options})[0], 200)
         self.assertEqual(self.post("/api/settings", {"key": "columns", "value": ["anime", "title"]})[0], 200)
         self.assertEqual(self.post("/api/settings", {"key": "columnOrder", "value": ["title", "anime"]})[0], 200)
-        candidate = {"id": 7, "title": "</script><script>alert(1)</script>"}
-        self.assertEqual(self.post("/api/settings", {"key": "anisonChoice", "id": 1, "value": {"none": True}})[0], 200)
-        self.assertEqual(self.post("/api/settings", {"key": "anisonChoice", "id": 2,
-                                                     "value": {"candidate": candidate}})[0], 200)
-        # Una nuova scelta per lo stesso brano sostituisce la precedente e diventa la più recente.
-        self.assertEqual(self.post("/api/settings", {"key": "anisonChoice", "id": 1,
-                                                     "value": {"candidate": {"id": 8}}})[0], 200)
+        self.assertEqual(self.post("/api/settings", {"key": "columns", "value": ["</script><script>"]})[0], 200)
         embedded = page_settings()
         self.assertNotIn("</script>", embedded)
+        self.assertEqual(json.loads(embedded)["columns"], ["</script><script>"])
+        self.assertEqual(self.post("/api/settings", {"key": "columns", "value": ["anime", "title"]})[0], 200)
+        embedded = page_settings()
         self.assertEqual(json.loads(embedded), {
             "options": {"format": "aac", "template": "{Anime} - {Song Name}", "language": "JP", "titleTag": "song",
                         "cover": True},
             "columns": ["anime", "title"], "columnOrder": ["title", "anime"],
-            "anisonChoices": [[2, {"candidate": candidate}], [1, {"candidate": {"id": 8}}]],
         })
         self.assertEqual(json.loads((self.history_dir / "config" / "settings.json").read_text("utf-8")),
                          json.loads(embedded))
@@ -150,15 +146,16 @@ class WebTests(unittest.TestCase):
                      {"key": "options", "value": {"format": "mp3", "template": "{Anime}", "language": "EN",
                                                   "cover": "si"}},
                      {"key": "columns", "value": ["anime", "anime"]}, {"key": "columnOrder", "value": "anime"},
-                     {"key": "anisonChoice", "id": True, "value": {"none": True}},
-                     {"key": "anisonChoice", "id": 3, "value": {"none": True, "candidate": {"id": 1}}},
-                     {"key": "anisonChoice", "id": 3, "value": {"candidate": {"id": "1"}}},
+                     # Le scelte di anison.online restano solo nella pagina e non si salvano più.
+                     {"key": "anisonChoice", "id": 3, "value": {"none": True}},
                      {"key": "unknown", "value": 1}):
             self.assertEqual(self.post("/api/settings", body)[0], 400, body)
         self.assertEqual(self.post("/api/settings", {"key": "columns", "value": []}, "http://evil.example")[0], 403)
-        with patch.object(web_app, "MAX_SAVED_CHOICES", 2):
-            self.post("/api/settings", {"key": "anisonChoice", "id": 3, "value": {"none": True}})
-        self.assertEqual([item[0] for item in json.loads(page_settings())["anisonChoices"]], [1, 3])
+        # Le scelte salvate dalle versioni precedenti vengono tolte alla prima modifica.
+        path = self.history_dir / "config" / "settings.json"
+        path.write_text(json.dumps({"anisonChoices": [[1, {"none": True}]]}), encoding="utf-8")
+        self.post("/api/settings", {"key": "columns", "value": ["title"]})
+        self.assertEqual(json.loads(path.read_text("utf-8")), {"columns": ["title"]})
 
     def test_download_language_and_row_number(self):
         with patch.object(web_app, "get_song", return_value={"annSongId": 3}) as lookup, \

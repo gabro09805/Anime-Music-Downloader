@@ -29,7 +29,7 @@ const busyListeners = [];
 let sortColumn = null;
 let sortAscending = true;
 
-// Opzioni, colonne e scelte di anison.online sono salvate sul server (cartella /config) e incluse
+// Opzioni e colonne sono salvate sul server (cartella /config) e incluse
 // nella pagina, così valgono in ogni browser. I valori rimasti nel browser dalle versioni precedenti
 // vengono usati finché il server non ne ha e poi trasferiti sul server.
 const savedSettings = (() => {

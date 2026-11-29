@@ -13,16 +13,14 @@ from tkinter import font as tkfont
 from urllib.parse import urlencode
 
 from anison_service import MATCH_THRESHOLD, list_source, match_song, normalize, seasons, strip_brackets
-from song_service import (DEFAULT_TEMPLATE, FILTER_VALUES, OUTPUT_FORMATS, SEARCH_FIELDS, STATUS_FAILED,
+from song_service import (DEFAULT_TEMPLATE, FILTER_VALUES, OUTPUT_FORMATS, SEARCH_FIELDS,
                           STATUS_SKIPPED, TEMPLATE_COLUMNS, DownloadHistory, SearchDisabled, advanced_search,
-                          anime_name, anime_year, download_with_history, get_song, media_url, search_songs,
+                          anime_name, anime_year, download_with_history, media_url, search_songs,
                           validate_options)
 
 APP_DIR = Path.home() / ".anime-music-downloader"
 HISTORY_FILE = APP_DIR / "cronologia.json"
 SETTINGS_FILE = APP_DIR / "impostazioni.json"
-CHOICES_FILE = APP_DIR / "scelte-anison.json"
-MAX_SAVED_CHOICES = 500
 MAX_MANUAL_RESULTS = 300
 LANGUAGES = {"Inglese (EN)": "EN", "Giapponese (JP)": "JP"}
 TITLE_TAG_LABELS = {"Solo nome brano": "song", "Nome anime - Nome brano": "anime-song"}
@@ -160,10 +158,10 @@ SEASON_NAMES = {"Winter": "Inverno", "Spring": "Primavera", "Summer": "Estate", 
 MATCH_STATUSES = {
     "attesa": "Da cercare", "trovata": "Trovata", "verificare": "Da verificare",
     "nessuna": "Nessuna corrispondenza", "scelta": "Scelta", "manuale": "Scelta manuale",
-    "salvata": "Scelta salvata", "esclusa": "Esclusa", "disattivata": "Ricerca disattivata",
+    "esclusa": "Esclusa", "disattivata": "Ricerca disattivata",
     "errore": "Ricerca non riuscita",
 }
-STATUS_COLORS = {"trovata": "#1a7f37", "scelta": "#1a7f37", "manuale": "#1a7f37", "salvata": "#1a7f37",
+STATUS_COLORS = {"trovata": "#1a7f37", "scelta": "#1a7f37", "manuale": "#1a7f37",
                  "verificare": "#9a6700", "nessuna": "#cf222e", "esclusa": "#cf222e", "errore": "#cf222e",
                  "disattivata": "#6e7781"}
 
@@ -209,8 +207,13 @@ def chosen(state):
     return state["candidates"][state["choice"]]
 
 
+def already_matched(state):
+    """Brano con una traccia già scelta o escluso: «Trova su AnisongDB» non lo cerca di nuovo."""
+    return chosen(state) is not None or state["status"] == "esclusa"
+
+
 def apply_candidates(state, candidates, threshold, saved=None):
-    """Applica i candidati trovati, rispettando un'eventuale scelta salvata in precedenza."""
+    """Applica i candidati trovati, rispettando un'eventuale scelta fatta in precedenza sulla lista aperta."""
     state["candidates"] = list(candidates)
     if saved and saved.get("none"):
         state["choice"], state["status"] = None, "esclusa"
@@ -220,7 +223,7 @@ def apply_candidates(state, candidates, threshold, saved=None):
         if index is None:
             state["candidates"].insert(0, saved["candidate"])
             index = 0
-        state["choice"], state["status"] = index, "salvata"
+        state["choice"], state["status"] = index, saved.get("status", "scelta")
     else:
         best = next((i for i, item in enumerate(state["candidates"]) if has_source(item["song"])), None)
         automatic = best is not None and (state["candidates"][best]["score"] or 0) >= threshold
@@ -330,31 +333,23 @@ class Settings:
 
 
 class ChoiceStore:
-    """Tracce AnisongDB scelte a mano per i brani di anison.online, valide anche dopo la chiusura."""
+    """Tracce AnisongDB scelte a mano per i brani di anison.online, valide solo per la lista aperta.
 
-    def __init__(self, path):
-        self.path = Path(path)
+    Restano se si cerca di nuovo un singolo brano o si caricano altri brani; si azzerano quando si carica
+    una nuova lista o si chiude il programma.
+    """
+
+    def __init__(self):
         self.items = {}
-        data = read_json(self.path, [])
-        for item in data if isinstance(data, list) else []:
-            if (isinstance(item, list) and len(item) == 2 and type(item[0]) is int and isinstance(item[1], dict)
-                    and (item[1].get("none") is True or self._valid(item[1].get("candidate")))):
-                self.items[item[0]] = item[1]
-
-    @staticmethod
-    def _valid(candidate):
-        song = candidate.get("song") if isinstance(candidate, dict) else None
-        return isinstance(song, dict) and type(song.get("annSongId")) is int and song["annSongId"] > 0
 
     def get(self, song_id):
         return self.items.get(song_id)
 
-    def set(self, song_id, candidate):
-        self.items.pop(song_id, None)
-        self.items[song_id] = {"candidate": candidate} if candidate else {"none": True}
-        while len(self.items) > MAX_SAVED_CHOICES:
-            self.items.pop(next(iter(self.items)))
-        write_json(self.path, [[key, value] for key, value in self.items.items()])
+    def set(self, song_id, candidate, status="scelta"):
+        self.items[song_id] = {"candidate": candidate, "status": status} if candidate else {"none": True}
+
+    def clear(self):
+        self.items.clear()
 
 
 # --- Interfaccia ---------------------------------------------------------------------------------
@@ -385,7 +380,7 @@ class Application(tk.Tk):
         self.events = queue.Queue()
         self.history = DownloadHistory(HISTORY_FILE)
         self.settings = Settings(SETTINGS_FILE)
-        self.choices = ChoiceStore(CHOICES_FILE)
+        self.choices = ChoiceStore()
         self.output_format, self.filename_template, self.language = self.settings.options()
         self.title_tag = self.settings.title_tag()
         self.cover = self.settings.get("cover", True)
@@ -1261,6 +1256,7 @@ class Application(tk.Tk):
             if not append:
                 self.anison_table.delete(*self.anison_table.get_children())
                 self.anison_rows = []
+                self.choices.clear()   # una nuova lista riparte dagli abbinamenti automatici
             known = {state["song"]["id"] for state in self.anison_rows}
             for song in data["songs"]:
                 if song["id"] in known:
@@ -1340,11 +1336,7 @@ class Application(tk.Tk):
             self.open_choice_dialog(state)
 
     def save_choice(self, state):
-        candidate = chosen(state)
-        try:
-            self.choices.set(state["song"]["id"], candidate)
-        except OSError as exc:
-            self.anison_status.set(f"Impossibile salvare la scelta: {exc}")
+        self.choices.set(state["song"]["id"], chosen(state), state["status"])
 
     def use_candidate(self, state, candidate, status):
         candidates = state["candidates"] or []
@@ -1545,13 +1537,21 @@ class Application(tk.Tk):
         if not selected:
             messagebox.showwarning("anison.online", "Seleziona almeno un brano.", parent=self)
             return
+        # I brani con una traccia già scelta (o esclusi) non vengono cercati di nuovo.
+        pending = [state for state in selected if not already_matched(state)]
+        skipped = len(selected) - len(pending)
+        skipped_text = f", {skipped} già trovati e non cercati di nuovo" if skipped else ""
+        if not pending:
+            self.anison_status.set(f"Tutti i {skipped} brani selezionati hanno già una traccia scelta o sono esclusi: "
+                                   "per cercarne uno di nuovo fai doppio clic sulla riga.")
+            return
 
         def done(result):
             self.stop_button.configure(state="disabled")
             failures, searched = result
             # Dopo un'interruzione il riepilogo conta solo i brani già cercati.
-            states = selected[:searched]
-            stopped = searched < len(selected)
+            states = pending[:searched]
+            stopped = searched < len(pending)
             found = sum(1 for state in states if chosen(state))
             excluded = sum(1 for state in states if state["status"] == "esclusa")
             disabled = sum(1 for state in states if state["status"] == "disattivata")
@@ -1560,7 +1560,8 @@ class Application(tk.Tk):
                 f"{len(states) - found - excluded - disabled - len(failures)} da verificare (doppio clic per scegliere), "
                 f"{excluded} esclusi, {len(failures)} non riusciti"
                 f"{f', {disabled} con ricerca disattivata su AnisongDB (riprova più tardi)' if disabled else ''} "
-                f"(su {len(states)}{f' cercati, {len(selected) - searched} non cercati' if stopped else ''}).")
+                f"(su {len(states)}{f' cercati, {len(pending) - searched} non cercati' if stopped else ''}"
+                f"{skipped_text}).")
             if failures:
                 messagebox.showerror("Trova su AnisongDB", "\n".join(failures), parent=self)
 
@@ -1568,7 +1569,7 @@ class Application(tk.Tk):
             self.stop_button.configure(state="disabled")
             self.anison_failed(exc)
         self.stop_matching.clear()
-        self.run_task(lambda: self._match_states(selected, "Ricerca su AnisongDB"), done, failed)
+        self.run_task(lambda: self._match_states(pending, "Ricerca su AnisongDB"), done, failed)
         self.stop_button.configure(state="normal")
 
     def anison_failed(self, exc):
@@ -1607,13 +1608,6 @@ class Application(tk.Tk):
                 self.ui(self.start_progress, self.anison_status,
                         f"Download {index}/{len(states)}: {song.get('songName') or 'Senza titolo'}")
                 try:
-                    if state["status"] == "salvata":
-                        # Le scelte salvate possono essere vecchie: i dati della traccia vengono riletti.
-                        try:
-                            song = get_song(candidate_id(candidate))
-                        except Exception as exc:
-                            self.history.add(song, STATUS_FAILED, message=str(exc))
-                            raise
                     entry = download_with_history(self.history, song, directory, *settings, state["number"],
                                                   title_tag=title_tag, cover=cover)
                     self.ui(self.anison_table.selection_remove, state["iid"])

@@ -35,7 +35,6 @@ STATIC_FILES = {
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 MAX_REQUEST_SIZE = 16384
-MAX_SAVED_CHOICES = 500
 # Segnaposto di index.html sostituito con le impostazioni salvate, lette dalla pagina all'avvio.
 SETTINGS_MARKER = b'<script id="saved-settings" type="application/json">{}</script>'
 # Il pulsante "Esci" di index.html è visibile solo quando l'accesso con password è attivo.
@@ -94,14 +93,6 @@ def clean_setting(body):
                 or any(not isinstance(item, str) or not 0 < len(item) <= 40 for item in value)):
             raise ValueError("Elenco delle colonne non valido.")
         return key, value
-    if key == "anisonChoice":
-        song_id = body.get("id")
-        candidate = value.get("candidate") if isinstance(value, dict) else None
-        if (type(song_id) is not int
-                or not (value == {"none": True} or (isinstance(candidate, dict) and len(value) == 1
-                                                     and type(candidate.get("id")) is int))):
-            raise ValueError("Scelta del brano non valida.")
-        return key, (song_id, value)
     raise ValueError("Impostazione sconosciuta.")
 
 
@@ -130,14 +121,9 @@ class WebSettings:
     def update(self, key, value):
         with self.lock:
             data = self._load()
-            if key == "anisonChoice":
-                # Una scelta alla volta (le richieste sono limitate a 16 KB); restano le ultime 500.
-                song_id, choice = value
-                choices = [item for item in data.get("anisonChoices", [])
-                           if isinstance(item, list) and len(item) == 2 and item[0] != song_id]
-                data["anisonChoices"] = (choices + [[song_id, choice]])[-MAX_SAVED_CHOICES:]
-            else:
-                data[key] = value
+            data[key] = value
+            # Le scelte di anison.online non sono più salvate sul server: valgono solo per la lista aperta.
+            data.pop("anisonChoices", None)
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_name(self.path.name + ".tmp")
             temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")

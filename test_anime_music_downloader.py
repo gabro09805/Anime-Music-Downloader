@@ -435,11 +435,16 @@ class DesktopHelperTests(unittest.TestCase):
         self.assertEqual((state["choice"], state["status"]), (0, "trovata"))
         self.gui.apply_candidates(state, [weak], 0.7)
         self.assertEqual((state["choice"], state["status"]), (None, "verificare"))
-        saved = {"candidate": {"score": None, "song": {"annSongId": 3, "audio": "c.mp3"}}}
+        saved = {"candidate": {"score": None, "song": {"annSongId": 3, "audio": "c.mp3"}}, "status": "manuale"}
         self.gui.apply_candidates(state, [good], 0.7, saved)
-        self.assertEqual((state["choice"], state["status"], len(state["candidates"])), (0, "salvata", 2))
+        self.assertEqual((state["choice"], state["status"], len(state["candidates"])), (0, "manuale", 2))
         self.gui.apply_candidates(state, [good], 0.7, {"none": True})
         self.assertEqual((state["choice"], state["status"]), (None, "esclusa"))
+        self.assertTrue(self.gui.already_matched(state))
+        self.gui.apply_candidates(state, [weak], 0.7)
+        self.assertFalse(self.gui.already_matched(state))
+        self.gui.apply_candidates(state, [good], 0.7)
+        self.assertTrue(self.gui.already_matched(state))
 
     def test_settings_and_choices_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,15 +459,14 @@ class DesktopHelperTests(unittest.TestCase):
             order, visible = settings.columns()
             self.assertEqual((order[0], len(order), visible), ("title", len(self.gui.COLUMNS), {"title"}))
 
-            choices_path = Path(tmp) / "scelte.json"
-            store = self.gui.ChoiceStore(choices_path)
-            with patch.object(self.gui, "MAX_SAVED_CHOICES", 2):
-                for song_id in (1, 2, 3):
-                    store.set(song_id, {"score": None, "song": {"annSongId": song_id * 10}})
-            store.set(4, None)
-            reloaded = self.gui.ChoiceStore(choices_path)
-            self.assertEqual(sorted(reloaded.items), [2, 3, 4])
-            self.assertEqual(reloaded.get(4), {"none": True})
+        store = self.gui.ChoiceStore()
+        candidate = {"score": None, "song": {"annSongId": 10}}
+        store.set(1, candidate, "manuale")
+        store.set(4, None, "esclusa")
+        self.assertEqual(store.get(1), {"candidate": candidate, "status": "manuale"})
+        self.assertEqual(store.get(4), {"none": True})
+        store.clear()
+        self.assertIsNone(store.get(1))
 
     def test_manual_payload_is_valid_advanced_search(self):
         with self.assertRaises(ValueError):
