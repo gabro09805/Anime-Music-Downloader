@@ -56,6 +56,7 @@ class WebTests(unittest.TestCase):
         self.assertIn(b"Anime Music Downloader", data)
         self.assertEqual(self.request("GET", "/app.js")[0], 200)
         self.assertEqual(self.request("GET", "/anison.js")[0], 200)
+        self.assertEqual(self.request("GET", "/library.js")[0], 200)
         self.assertEqual(self.request("GET", "/style.css")[0], 200)
         self.assertEqual(self.request("GET", "/web_app.py")[0], 404)
 
@@ -125,6 +126,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.post("/api/settings", {"key": "options", "value": options})[0], 200)
         self.assertEqual(self.post("/api/settings", {"key": "columns", "value": ["anime", "title"]})[0], 200)
         self.assertEqual(self.post("/api/settings", {"key": "columnOrder", "value": ["title", "anime"]})[0], 200)
+        self.assertEqual(self.post("/api/settings", {"key": "libraryColumns", "value": ["file", "title"]})[0], 200)
+        self.assertEqual(self.post("/api/settings", {"key": "libraryColumnOrder", "value": ["file", "cover"]})[0], 200)
         self.assertEqual(self.post("/api/settings", {"key": "columns", "value": ["</script><script>"]})[0], 200)
         embedded = page_settings()
         self.assertNotIn("</script>", embedded)
@@ -135,6 +138,7 @@ class WebTests(unittest.TestCase):
             "options": {"format": "aac", "template": "{Anime} - {Song Name}", "language": "JP", "titleTag": "song",
                         "cover": True},
             "columns": ["anime", "title"], "columnOrder": ["title", "anime"],
+            "libraryColumns": ["file", "title"], "libraryColumnOrder": ["file", "cover"],
         })
         self.assertEqual(json.loads((self.history_dir / "config" / "settings.json").read_text("utf-8")),
                          json.loads(embedded))
@@ -146,6 +150,7 @@ class WebTests(unittest.TestCase):
                      {"key": "options", "value": {"format": "mp3", "template": "{Anime}", "language": "EN",
                                                   "cover": "si"}},
                      {"key": "columns", "value": ["anime", "anime"]}, {"key": "columnOrder", "value": "anime"},
+                     {"key": "libraryColumns", "value": ["file", "file"]},
                      # Le scelte di anison.online restano solo nella pagina e non si salvano più.
                      {"key": "anisonChoice", "id": 3, "value": {"none": True}},
                      {"key": "unknown", "value": 1}):
@@ -379,6 +384,55 @@ class WebTests(unittest.TestCase):
         cookie = response.getheader("Set-Cookie")
         self.assertIn(f"Max-Age={web_app.REMEMBER_SECONDS}", cookie)
         self.assertIn("Secure", cookie)
+
+    def test_library_list_cover_and_add(self):
+        jpeg = b"\xff\xd8\xff\xe0" + b"x" * 40
+        with tempfile.TemporaryDirectory() as tmp, patch.object(web_app, "DOWNLOAD_DIR", Path(tmp)):
+            (Path(tmp) / "with.mp3").write_bytes(song_service.id3_tag({"title": "A"}, (jpeg, "image/png")) + b"audio")
+            (Path(tmp) / "without.mp3").write_bytes(song_service.id3_tag({"title": "B"}) + b"audio")
+            status, data = self.post("/api/library/list", {})
+            self.assertEqual(status, 200)
+            entries = json.loads(data)["entries"]
+            self.assertEqual([(entry["file"], entry["title"], entry["cover"]) for entry in entries],
+                             [("with.mp3", "A", True), ("without.mp3", "B", False)])
+            response, data = self.raw_request("GET", "/library/cover?file=with.mp3")
+            # Il tipo viene dai byte dell'immagine, non da quello dichiarato nel tag.
+            self.assertEqual((response.status, response.getheader("Content-Type"), data), (200, "image/jpeg", jpeg))
+            for query in ("file=without.mp3", "file=..%2Fwith.mp3", "file=missing.mp3", "", "file=a&file=b"):
+                with self.subTest(query=query):
+                    self.assertEqual(self.request("GET", f"/library/cover?{query}")[0], 404)
+            self.assertEqual(self.request("GET", "/library/cover?file=with.mp3", headers={"Host": "evil.example"})[0],
+                             403)
+            result = {"status": "aggiunta", "message": "Copertina aggiunta.", "match": None}
+            with patch.object(web_app, "add_cover", return_value=result) as add:
+                status, data = self.post("/api/library/cover", {"file": "without.mp3"})
+            self.assertEqual((status, json.loads(data)), (200, result))
+            add.assert_called_once_with(Path(tmp), "without.mp3", web_app.HISTORY)
+            # Traccia scelta a mano: la copertina viene sostituita.
+            with patch.object(web_app, "set_cover", return_value=result) as manual:
+                status, data = self.post("/api/library/cover", {"file": "with.mp3", "annSongId": 7})
+            self.assertEqual((status, json.loads(data)), (200, result))
+            manual.assert_called_once_with(Path(tmp), "with.mp3", 7)
+            for song_id in ("7", 0, True, None):
+                with self.subTest(song_id=song_id):
+                    self.assertEqual(self.post("/api/library/cover", {"file": "with.mp3", "annSongId": song_id})[0],
+                                     400)
+            self.assertEqual(self.post("/api/library/cover", {"file": "../x.mp3"})[0], 400)
+            self.assertEqual(self.post("/api/library/cover", {"file": "with.mp3"}, origin="http://evil.example")[0],
+                             403)
+            # Modifica manuale dei metadati.
+            status, data = self.post("/api/library/tags", {"file": "without.mp3", "tags": {"title": "Nuovo"}})
+            self.assertEqual((status, json.loads(data)["entry"]["title"]), (200, "Nuovo"))
+            for body in ({"file": "without.mp3", "tags": {"lyrics": "x"}}, {"file": "without.mp3"},
+                         {"file": "../x.mp3", "tags": {"title": "x"}}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.post("/api/library/tags", body)[0], 400)
+            self.assertEqual(self.post("/api/library/tags", {"file": "without.mp3", "tags": {"title": "x"}},
+                                       origin="http://evil.example")[0], 403)
+            self.enable_login()
+            self.assertEqual(self.post("/api/library/tags", {"file": "without.mp3", "tags": {"title": "x"}})[0], 401)
+            self.assertEqual(self.request("GET", "/library/cover?file=with.mp3")[0], 401)
+            self.assertEqual(self.post("/api/library/list", {})[0], 401)
 
 
 if __name__ == "__main__":

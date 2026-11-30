@@ -5,7 +5,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY song_service.py anison_service.py web_app.py ./
+COPY song_service.py anison_service.py library_service.py web_app.py ./
 COPY web ./web
 # Le cartelle appartengono all'utente del container: i volumi con nome vuoti ne copiano il proprietario.
 ARG PUID=1000

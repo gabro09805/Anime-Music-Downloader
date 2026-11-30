@@ -10,9 +10,10 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from anison_service import MATCH_THRESHOLD, list_source, match_song, seasons
+from library_service import add_cover, file_cover, list_library, set_cover, write_tags
 from song_service import (DEFAULT_TEMPLATE, STATUS_FAILED, DownloadHistory, SearchDisabled, advanced_search,
                           anime_year, download_with_history, get_song, search_songs, validate_options,
                           validate_title_tag)
@@ -24,7 +25,8 @@ HISTORY = DownloadHistory(os.environ.get("HISTORY_FILE") or DOWNLOAD_DIR / ".cro
 # Opzioni dell'interfaccia web, condivise da tutti i browser (nel container: la cartella /config).
 CONFIG_DIR = Path(os.environ.get("CONFIG_DIR") or DOWNLOAD_DIR)
 API_PATHS = ("/api/login", "/api/logout", "/api/search", "/api/download", "/api/options/validate", "/api/history", "/api/history/clear",
-             "/api/settings", "/api/anison/list", "/api/anison/seasons", "/api/anison/match")
+             "/api/settings", "/api/anison/list", "/api/anison/seasons", "/api/anison/match",
+             "/api/library/list", "/api/library/cover", "/api/library/tags")
 HISTORY_FIELDS = ("time", "status", "annSongId", "title", "artist", "anime", "file", "message")
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -32,9 +34,12 @@ STATIC_FILES = {
     "/login.js": ("login.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/anison.js": ("anison.js", "text/javascript; charset=utf-8"),
+    "/library.js": ("library.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 MAX_REQUEST_SIZE = 16384
+# Copertina di un brano della cartella dei download (GET, ?file=<nome del file>).
+LIBRARY_COVER_PATH = "/library/cover"
 # Segnaposto di index.html sostituito con le impostazioni salvate, lette dalla pagina all'avvio.
 SETTINGS_MARKER = b'<script id="saved-settings" type="application/json">{}</script>'
 # Il pulsante "Esci" di index.html è visibile solo quando l'accesso con password è attivo.
@@ -88,7 +93,7 @@ def clean_setting(body):
             raise ValueError("Opzione della copertina non valida.")
         return key, {**{name: value[name] for name in ("format", "template", "language")}, "titleTag": title_tag,
                      "cover": cover}
-    if key in ("columns", "columnOrder"):
+    if key in ("columns", "columnOrder", "libraryColumns", "libraryColumnOrder"):
         if (not isinstance(value, list) or len(value) > 50 or len(set(map(str, value))) != len(value)
                 or any(not isinstance(item, str) or not 0 < len(item) <= 40 for item in value)):
             raise ValueError("Elenco delle colonne non valido.")
@@ -266,8 +271,12 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_host():
             self.send_json(403, {"error": "Host non autorizzato."})
             return
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         resource = STATIC_FILES.get(path)
+        if path == LIBRARY_COVER_PATH:
+            self.library_cover(url.query)
+            return
         if resource is None:
             self.send_json(404, {"error": "Pagina non trovata."})
             return
@@ -300,6 +309,28 @@ class Handler(BaseHTTPRequestHandler):
             if login_enabled():
                 data = data.replace(LOGOUT_MARKER, LOGOUT_MARKER.replace(b" hidden", b""))
         self.send_data(200, data, content_type)
+
+    def library_cover(self, query):
+        if not self.authorized():
+            self.send_json(401, {"error": "Accesso richiesto.", "code": "accesso_richiesto"})
+            return
+        names = parse_qs(query).get("file", [])
+        try:
+            if len(names) != 1:
+                raise ValueError("Nome del file non valido.")
+            cover = file_cover(DOWNLOAD_DIR, names[0])
+        except ValueError as exc:
+            self.send_json(404, {"error": str(exc)})
+            return
+        except OSError:
+            logging.exception("Impossibile leggere la copertina")
+            self.send_json(500, {"error": "Impossibile leggere la copertina."})
+            return
+        if cover is None:
+            self.send_json(404, {"error": "Il brano non ha una copertina."})
+            return
+        image, mime = cover   # il tipo viene dai byte dell'immagine (solo JPEG o PNG), non dal tag
+        self.send_data(200, image, mime)
 
     def do_POST(self):
         if self.path not in API_PATHS:
@@ -351,6 +382,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"candidates": [{**song_summary(song), "score": score}
                                                     for score, song in matches],
                                      "threshold": MATCH_THRESHOLD})
+            elif self.path == "/api/library/list":
+                self.send_json(200, {"entries": list_library(DOWNLOAD_DIR)})
+            elif self.path == "/api/library/cover":
+                # Con annSongId la traccia è stata scelta a mano e la copertina presente viene sostituita.
+                if "annSongId" in body:
+                    self.send_json(200, set_cover(DOWNLOAD_DIR, body.get("file"), body["annSongId"]))
+                else:
+                    self.send_json(200, add_cover(DOWNLOAD_DIR, body.get("file"), HISTORY))
+            elif self.path == "/api/library/tags":
+                self.send_json(200, {"entry": write_tags(DOWNLOAD_DIR, body.get("file"), body.get("tags"))})
             elif self.path == "/api/history":
                 self.send_json(200, {"entries": [{field: entry.get(field) for field in HISTORY_FIELDS}
                                                  for entry in HISTORY.entries()]})

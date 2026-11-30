@@ -3,6 +3,7 @@
 const form = document.querySelector("#search-form");
 const searchButton = document.querySelector("#search-button");
 const downloadButton = document.querySelector("#download");
+const downloadStopButton = document.querySelector("#download-stop");
 const selectAll = document.querySelector("#select-all");
 const results = document.querySelector("#results");
 const count = document.querySelector("#count");
@@ -590,15 +591,29 @@ selectAll.addEventListener("change", () => {
   updateSelection();
 });
 
+// Impostato da «Ferma download»: la coda si interrompe dopo il brano in corso.
+let downloadStopRequested = false;
+
+downloadStopButton.addEventListener("click", () => {
+  downloadStopRequested = true;
+  downloadStopButton.disabled = true;
+  status.textContent = "Interruzione dei download dopo il brano in corso...";
+});
+
 downloadButton.addEventListener("click", async () => {
   if (busy) return;
   const selected = choices().filter(box => box.checked);
   setBusy(true);
   errors.textContent = "";
+  downloadStopRequested = false;
+  downloadStopButton.disabled = false;
+  downloadStopButton.hidden = false;
   const failures = [];
   let completed = 0;
   let skipped = 0;
+  let processed = 0;
   for (const [index, box] of selected.entries()) {
+    if (downloadStopRequested) break;
     const label = `Download ${index + 1}/${selected.length}: ${box.dataset.title}`;
     const started = Date.now();
     status.textContent = label;
@@ -615,10 +630,14 @@ downloadButton.addEventListener("click", async () => {
     } finally {
       clearInterval(timer);
     }
+    processed++;
     await loadHistory();
   }
-  status.textContent = `Download terminati: ${completed} scaricati, ${skipped} saltati perché già presenti, ` +
-    `${failures.length} non riusciti (su ${selected.length}). Dettagli nella cronologia.`;
+  downloadStopButton.hidden = true;
+  const stopped = processed < selected.length;
+  status.textContent = `${stopped ? "Download interrotti" : "Download terminati"}: ${completed} scaricati, ` +
+    `${skipped} saltati perché già presenti, ${failures.length} non riusciti (su ${selected.length}` +
+    `${stopped ? `; ${selected.length - processed} non scaricati, ancora selezionati` : ""}). Dettagli nella cronologia.`;
   errors.textContent = failures.join("\n");
   setBusy(false);
 });

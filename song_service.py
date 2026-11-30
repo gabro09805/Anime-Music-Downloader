@@ -6,6 +6,7 @@ import string
 import subprocess
 import tempfile
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -220,7 +221,9 @@ def media_url(value):
 
 
 def safe_filename(value):
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip(" .")
+    # I caratteri non ammessi da Windows vengono tolti (non sostituiti); gli spazi rimasti doppi si uniscono.
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", value)
+    name = re.sub(r" {2,}", " ", name).strip(" .")
     name = name[:180].encode("utf-8")[:200].decode("utf-8", errors="ignore").rstrip(" .") or "traccia"
     if re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", name, re.I):
         name = "_" + name
@@ -300,17 +303,55 @@ COVER_MAX_BYTES = 8 * 1024 * 1024
 COVER_CACHE_SIZE = 32
 _cover_cache = {}
 _cover_lock = threading.Lock()
+# AniList limita le richieste al minuto (oggi 30, con limiti anche sulle raffiche) e risponde HTTP 429
+# con Retry-After: scaricando una lunga coda le copertine sparivano. Le chiamate vengono distanziate
+# e, se arriva comunque un 429, si aspetta il tempo indicato e si riprova.
+ANILIST_INTERVAL = 2.1
+RATE_LIMIT_ATTEMPTS = 3
+RATE_LIMIT_MAX_WAIT = 65
+_rate_lock = threading.Lock()
+_rate_next = {}
+
+
+def _reserve_slot(host, interval=0.0, pause=0.0):
+    """Prenota il prossimo turno per l'host e restituisce quanti secondi aspettare."""
+    with _rate_lock:
+        now = time.monotonic()
+        start = max(now + pause, _rate_next.get(host, 0.0))
+        _rate_next[host] = start + interval
+        return start - now
+
+
+def _retry_after(error):
+    try:
+        value = float(error.headers.get("Retry-After", "")) if error.headers else None
+    except (TypeError, ValueError):
+        value = None
+    return 5.0 if value is None or value < 0 else value
 
 
 def _get_json(url, body=None):
     # Kitsu usa JSON:API e rifiuta (HTTP 406) le richieste che accettano solo application/json.
-    request = Request(url, data=json.dumps(body).encode("utf-8") if body is not None else None,
-                      headers={"User-Agent": HEADERS["User-Agent"],
-                               "Accept": "application/vnd.api+json, application/json",
-                               **({"Content-Type": "application/json"} if body is not None else {})},
-                      method="POST" if body is not None else "GET")
-    with urlopen(request, timeout=15) as response:
-        return json.load(response)
+    host = urlparse(url).hostname or ""
+    interval = ANILIST_INTERVAL if url == ANILIST_API else 0.0
+    for attempt in range(RATE_LIMIT_ATTEMPTS):
+        wait = _reserve_slot(host, interval)
+        if wait > 0:
+            time.sleep(wait)
+        request = Request(url, data=json.dumps(body).encode("utf-8") if body is not None else None,
+                          headers={"User-Agent": HEADERS["User-Agent"],
+                                   "Accept": "application/vnd.api+json, application/json",
+                                   **({"Content-Type": "application/json"} if body is not None else {})},
+                          method="POST" if body is not None else "GET")
+        try:
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+        except HTTPError as error:
+            pause = _retry_after(error) if error.code == 429 else None
+            if pause is None or pause > RATE_LIMIT_MAX_WAIT or attempt == RATE_LIMIT_ATTEMPTS - 1:
+                raise
+            # Anche le altre richieste verso lo stesso host aspettano la fine del blocco.
+            _reserve_slot(host, interval, pause)
 
 
 def _dig(data, *keys):
@@ -434,7 +475,8 @@ def filename_for_song(song, template, language="EN", row_number=None):
         raise ValueError("Numero di riga non valido.")
     anime = anime_name(song, language)
     dub, rebroadcast = song.get("isDub"), song.get("isRebroadcast")
-    broadcast = "Dub/Rebroadcast" if dub and rebroadcast else "Dub" if dub else "Rebroadcast" if rebroadcast else "Normal"
+    # Nel nome del file la barra verrebbe tolta ("DubRebroadcast"): qui si usa uno spazio.
+    broadcast = "Dub Rebroadcast" if dub and rebroadcast else "Dub" if dub else "Rebroadcast" if rebroadcast else "Normal"
     values = {
         "Row Number": row_number,
         "ANN ID": song.get("annId"),

@@ -344,34 +344,50 @@
     song_categories: ["standard", "other", "character", "chanting", "instrumental"],
     anime_types: ["tv", "movie", "ova", "ona", "special", "other"], season: "", difficulty: ""
   };
-  let manualState = null;
+  // Ricerca in corso: brano di riferimento, traccia attuale e cosa fare con quella scelta.
+  let manualSearchRequest = null;
   const simplify = text => String(text || "").normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
   const withoutBrackets = text => String(text || "").replace(/\([^)]*\)|\[[^\]]*\]|（[^）]*）/g, " ").replace(/\s+/g, " ").trim();
 
-  function openManualSearch(state) {
-    manualState = state;
-    const song = state.song;
-    $("#manual-song").textContent = `Brano su anison.online: ${song.title || "—"} — ${song.artist || "—"}` +
-      `${song.anime ? ` (${song.anime}${song.type ? `, ${song.type}` : ""})` : ""}`;
-    manualTitle.value = withoutBrackets(song.title) || song.title || "";
-    manualAnime.value = song.anime || "";
-    manualArtist.value = "";
-    manualArtist.placeholder = song.artist ? `es. ${song.artist}` : "";
+  // Finestra di ricerca manuale su AnisongDB, usata anche dalla scheda Libreria (library.js).
+  // request: {description, title, anime, artist, artistHint, reference: {title, artist}, currentId,
+  //           unusable(result) → motivo per cui la traccia non si può usare oppure "", choose(result)}
+  function openTrackSearch(request) {
+    manualSearchRequest = request;
+    $("#manual-song").textContent = request.description;
+    manualTitle.value = request.title || "";
+    manualAnime.value = request.anime || "";
+    manualArtist.value = request.artist || "";
+    manualArtist.placeholder = request.artistHint ? `es. ${request.artistHint}` : "";
     manualStatus.textContent = "Modifica i campi e premi Cerca.";
     manualError.textContent = "";
     manualResults.replaceChildren();
     manualDialog.showModal();
     manualTitle.focus();
   }
+  window.openTrackSearch = openTrackSearch;
 
-  // I risultati più simili al brano di anison.online vengono mostrati per primi.
+  function openManualSearch(state) {
+    const song = state.song;
+    openTrackSearch({
+      description: `Brano su anison.online: ${song.title || "—"} — ${song.artist || "—"}` +
+        `${song.anime ? ` (${song.anime}${song.type ? `, ${song.type}` : ""})` : ""}`,
+      title: withoutBrackets(song.title) || song.title || "", anime: song.anime || "", artist: "",
+      artistHint: song.artist, reference: song, currentId: chosen(state)?.id,
+      unusable: result => result.source ? "" : "Nessun file disponibile per questa traccia",
+      choose: result => chooseManual(state, result)
+    });
+  }
+
+  // I risultati più simili al brano di riferimento vengono mostrati per primi.
   function relevance(result) {
-    const title = simplify(manualState.song.title), base = simplify(withoutBrackets(manualState.song.title));
+    const reference = manualSearchRequest.reference;
+    const title = simplify(reference.title), base = simplify(withoutBrackets(reference.title));
     const name = simplify(result.title);
     let score = name === title || name === base ? 3 : name && base && (name.includes(base) || base.includes(name)) ? 2 : 0;
-    const artist = simplify(manualState.song.artist).slice(0, 6);
+    const artist = simplify(reference.artist).slice(0, 6);
     if (artist && simplify(result.artist).includes(artist)) score += 1;
-    return score + (result.source ? 0.5 : 0);
+    return score + (manualSearchRequest.unusable(result) ? 0 : 0.5);
   }
 
   manualForm.addEventListener("submit", async event => {
@@ -402,14 +418,19 @@
   });
 
   function renderManualResults(results) {
-    const current = chosen(manualState)?.id;
+    const request = manualSearchRequest;
+    const current = request.currentId;
     manualResults.replaceChildren(...results.slice(0, 300).map(result => {
       const row = document.createElement("tr");
       if (result.id === current) row.className = "current";
       const action = document.createElement("td");
-      const use = actionButton(result.id === current ? "Scelta" : "Usa", () => chooseManual(result));
-      use.disabled = !result.source || result.id === current;
-      if (!result.source) use.title = "Nessun file disponibile per questa traccia";
+      const use = actionButton(result.id === current ? "Scelta" : "Usa", () => {
+        manualDialog.close();
+        request.choose(result);
+      });
+      const reason = request.unusable(result);
+      use.disabled = Boolean(reason) || result.id === current;
+      if (reason) use.title = reason;
       action.appendChild(use);
       row.appendChild(action);
       for (const value of [result.title, result.artist, result.anime, result.type, result.season]) textCell(row, value);
@@ -425,8 +446,7 @@
     }));
   }
 
-  function chooseManual(result) {
-    const state = manualState;
+  function chooseManual(state, result) {
     if (state.candidates === null) state.candidates = [];
     let index = state.candidates.findIndex(candidate => candidate.id === result.id);
     if (index < 0) { state.candidates.unshift(result); index = 0; }
@@ -434,7 +454,6 @@
     state.status = "manuale";
     saveChoice(state);
     renderMatch(state);
-    manualDialog.close();
   }
 
   $("#manual-close").addEventListener("click", () => manualDialog.close());
@@ -593,8 +612,7 @@
     }
     setBusy(true);
     stopRequested = false;
-    stopButton.disabled = false;
-    stopButton.hidden = false;
+    showStop("Ferma ricerca");
     const {failures, searched} = await matchAll(selected, "Ricerca su AnisongDB");
     stopButton.hidden = true;
     // Dopo un'interruzione il riepilogo conta solo i brani già cercati; gli altri restano da cercare.
@@ -612,10 +630,19 @@
     setBusy(false);
   });
 
+  // Lo stesso pulsante ferma la ricerca o i download: il testo indica cosa è in corso.
+  function showStop(label) {
+    stopButton.textContent = label;
+    stopButton.disabled = stopRequested;
+    stopButton.hidden = false;
+  }
+
   stopButton.addEventListener("click", () => {
     stopRequested = true;
     stopButton.disabled = true;
-    status.textContent = "Interruzione della ricerca dopo il brano in corso...";
+    status.textContent = stopButton.textContent === "Ferma download"
+      ? "Interruzione dei download dopo il brano in corso..."
+      : "Interruzione della ricerca dopo il brano in corso...";
   });
 
   downloadButton.addEventListener("click", async () => {
@@ -624,9 +651,14 @@
     setBusy(true);
     errors.textContent = "";
     stopRequested = false;
+    showStop("Ferma ricerca");
     const {failures} = await matchAll(states.filter(state => state.candidates === null), "Ricerca su AnisongDB");
-    let completed = 0, skipped = 0, unresolved = 0, excluded = 0, disabled = 0;
+    showStop("Ferma download");
+    let completed = 0, skipped = 0, unresolved = 0, excluded = 0, disabled = 0, processed = 0;
     for (const [index, state] of states.entries()) {
+      // Interrotto durante la ricerca o i download: i brani restanti non vengono scaricati.
+      if (stopRequested) break;
+      processed++;
       const candidate = chosen(state);
       if (!candidate) {
         if (state.status === "esclusa") excluded++;
@@ -651,11 +683,14 @@
       }
       await loadHistory();
     }
-    status.textContent = `Download terminati: ${completed} scaricati, ${skipped} saltati perché già presenti, ` +
+    stopButton.hidden = true;
+    const stopped = processed < states.length;
+    status.textContent = `${stopped ? "Download interrotti" : "Download terminati"}: ${completed} scaricati, ` +
+      `${skipped} saltati perché già presenti, ` +
       `${unresolved} da verificare (scegli la traccia con il menu o «Cerca» e riprova), ${excluded} esclusi, ` +
       `${failures.length} non riusciti` +
       `${disabled ? `, ${disabled} non cercati perché AnisongDB ha disattivato la ricerca (riprova più tardi)` : ""} ` +
-      `(su ${states.length}).`;
+      `(su ${states.length}${stopped ? `; ${states.length - processed} non elaborati, ancora selezionati` : ""}).`;
     errors.textContent = failures.join("\n");
     setBusy(false);
   });

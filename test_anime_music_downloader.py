@@ -55,7 +55,7 @@ class DownloadTests(unittest.TestCase):
         template = "{anime} - {titolo} - {artista} - {anno} - {season} - {tipo}"
         app.validate_options("aac", template)
         self.assertEqual(app.filename_for_song(song, template),
-                         "Hunter_Name - A_B - Artist - 1999 - Fall 1999 - Opening 1")
+                         "HunterName - AB - Artist - 1999 - Fall 1999 - Opening 1")
         self.assertEqual(app.filename_for_song({}, app.DEFAULT_TEMPLATE), "Artista sconosciuto - Senza titolo")
         self.assertLessEqual(len(app.safe_filename("音" * 180).encode("utf-8")), 200)
 
@@ -67,7 +67,7 @@ class DownloadTests(unittest.TestCase):
                 "isRebroadcast": True, "annId": 42, "annSongId": 43, "amqSongId": 44,
                 "songDifficulty": 0, "songLength": 90, "audio": "file.mp3"}
         values = ["7", "42", "43", "44", "Fall 2013", "2013", "TV", "Shingeki no Kyojin",
-                  "Dub_Rebroadcast", "Opening 1", "Standard", "Song", "Artist", "Composer",
+                  "Dub Rebroadcast", "Opening 1", "Standard", "Song", "Artist", "Composer",
                   "Arranger", "0", "90", "Audio"]
         for field, expected in zip(app.TEMPLATE_COLUMNS, values):
             with self.subTest(field=field):
@@ -125,7 +125,11 @@ class DownloadTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 app.media_url(value)
         self.assertEqual(app.safe_filename("CON"), "_CON")
-        self.assertEqual(app.safe_filename('a/b: c'), "a_b_ c")
+        self.assertEqual(app.safe_filename('a/b: c'), "ab c")
+        self.assertEqual(app.safe_filename("Agents of the Four Seasons: Dance of Spring"),
+                         "Agents of the Four Seasons Dance of Spring")
+        self.assertEqual(app.safe_filename("A | B?"), "A B")
+        self.assertEqual(app.safe_filename(':?'), "traccia")
 
     def test_download_skips_existing_file(self):
         song = {"audio": "file.mp3", "songArtist": "Artist", "songName": "Song"}
@@ -211,6 +215,25 @@ class DownloadTests(unittest.TestCase):
         with patch.object(app, "_get_json", side_effect=OSError("offline")):
             self.assertIsNone(app.fetch_cover({"linked_ids": {"anilist": 9}}))
         self.assertNotIn(("anilist", 9), app._cover_cache)
+
+    def test_get_json_waits_and_retries_on_rate_limit(self):
+        app._rate_next.clear()
+
+        def limited(code, retry_after):
+            return app.HTTPError(app.ANILIST_API, code, "err", {"Retry-After": retry_after}, None)
+
+        with patch.object(app, "urlopen", side_effect=[limited(429, "7"), io.BytesIO(b'{"ok": 1}')]), \
+             patch.object(app.time, "sleep") as sleep:
+            self.assertEqual(app._get_json(app.ANILIST_API, {"query": "q"}), {"ok": 1})
+        self.assertGreaterEqual(sleep.call_args.args[0], 7)
+        # Altri errori, o un'attesa troppo lunga, non vengono ritentati.
+        for error in (limited(404, "1"), limited(429, "3600")):
+            app._rate_next.clear()
+            with patch.object(app, "urlopen", side_effect=[error]) as opened, \
+                 patch.object(app.time, "sleep"), self.assertRaises(app.HTTPError):
+                app._get_json(app.KITSU_API + "1")
+            self.assertEqual(opened.call_count, 1)
+        app._rate_next.clear()
 
     def test_download_image_checks_host_and_format(self):
         for url in ("http://s4.anilist.co/a.jpg", "https://evil.example/a.jpg", "https://anilist.co.evil.com/a.jpg",
@@ -446,6 +469,20 @@ class DesktopHelperTests(unittest.TestCase):
         self.gui.apply_candidates(state, [good], 0.7)
         self.assertTrue(self.gui.already_matched(state))
 
+    def test_fit_column_widths(self):
+        fit = self.gui.fit_column_widths
+        limits = {"date": 60, "title": 220, "file": 280}
+        # Poche colonne: quelle corte restano strette, le lunghe si dividono lo spazio senza troncare.
+        self.assertEqual(fit({"date": 50, "title": 400, "file": 500}, 1200, limits),
+                         {"date": 50, "title": 400, "file": 500})
+        self.assertEqual(fit({"date": 50, "title": 400, "file": 900}, 1050, limits),
+                         {"date": 50, "title": 400, "file": 600})
+        self.assertEqual(fit({"date": 50, "title": 800, "file": 900}, 1050, limits),
+                         {"date": 50, "title": 500, "file": 500})
+        # Spazio insufficiente: le colonne lunghe non scendono sotto il loro limite.
+        self.assertEqual(fit({"date": 50, "title": 800, "file": 900}, 300, limits),
+                         {"date": 50, "title": 220, "file": 280})
+
     def test_settings_and_choices_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "impostazioni.json"
@@ -458,6 +495,13 @@ class DesktopHelperTests(unittest.TestCase):
             self.assertEqual(settings.options(), ("mp3", app.DEFAULT_TEMPLATE, "JP"))
             order, visible = settings.columns()
             self.assertEqual((order[0], len(order), visible), ("title", len(self.gui.COLUMNS), {"title"}))
+            # Libreria: tutte visibili se non salvate, "Esito" non si può nascondere né spostare.
+            order, visible = settings.library_columns()
+            self.assertEqual((order, visible), (list(self.gui.LIBRARY_COLUMN_KEYS), set(self.gui.LIBRARY_COLUMN_KEYS)))
+            self.assertNotIn("outcome", order)
+            settings.update(library_column_order=["file", "outcome"], library_columns=["file", "outcome"])
+            order, visible = self.gui.Settings(path).library_columns()
+            self.assertEqual((order[0], len(order), visible), ("file", len(self.gui.LIBRARY_COLUMN_KEYS), {"file"}))
 
         store = self.gui.ChoiceStore()
         candidate = {"score": None, "song": {"annSongId": 10}}

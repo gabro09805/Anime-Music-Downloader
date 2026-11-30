@@ -2,6 +2,8 @@ import json
 import os
 import queue
 import re
+import shutil
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -13,6 +15,8 @@ from tkinter import font as tkfont
 from urllib.parse import urlencode
 
 from anison_service import MATCH_THRESHOLD, list_source, match_song, normalize, seasons, strip_brackets
+from library_service import (COVER_ADDED, COVER_PRESENT, MAX_TAG_TEXT, TAG_LABELS, add_cover, file_cover,
+                             list_library, set_cover, write_tags)
 from song_service import (DEFAULT_TEMPLATE, FILTER_VALUES, OUTPUT_FORMATS, SEARCH_FIELDS,
                           STATUS_SKIPPED, TEMPLATE_COLUMNS, DownloadHistory, SearchDisabled, advanced_search,
                           anime_name, anime_year, download_with_history, media_url, search_songs,
@@ -280,6 +284,106 @@ def find_candidates(song):
 
 # --- File di impostazioni ------------------------------------------------------------------------
 
+# --- Libreria (brani nella cartella di destinazione) --------------------------------------------------
+
+LIBRARY_FILTERS = (("", "Tutti i brani"), ("missing", "Senza copertina"), ("present", "Con copertina"))
+LIBRARY_COLUMNS = (("cover", "Copertina", 80), ("title", "Titolo", 220), ("artist", "Artista", 180),
+                   ("album", "Anime (album)", 200), ("date", "Anno", 60), ("comment", "Commento", 220),
+                   ("composer", "Compositore", 160), ("genre", "Genere", 70), ("file", "File", 280),
+                   ("outcome", "Esito", 170))
+# Colonne della Libreria che si possono nascondere e riordinare: "Esito" resta sempre visibile e in fondo
+# (come la colonna Azione di web/library.js).
+LIBRARY_COLUMN_KEYS = tuple(key for key, _, _ in LIBRARY_COLUMNS if key != "outcome")
+LIBRARY_OUTCOMES = {"aggiunta": "Copertina aggiunta", "già presente": "Già presente",
+                    "copertina non trovata": "Copertina non trovata", "traccia non trovata": "Traccia non trovata",
+                    "errore": "Non riuscito"}
+OUTCOME_COLORS = {"aggiunta": "#1a7f37", "già presente": "#1a7f37", "copertina non trovata": "#9a6700",
+                  "traccia non trovata": "#cf222e", "errore": "#cf222e"}
+PREVIEW_SIZE = 240
+
+
+def fit_column_widths(naturals, available, limits):
+    """Larghezze delle colonne della Libreria (come fitColumns in web/library.js).
+
+    naturals: larghezza che serve a ogni colonna per il testo intero; limits: larghezza minima di una colonna
+    troncata. Le colonne corte hanno la larghezza che serve; le altre si dividono in parti uguali lo spazio
+    rimasto, senza scendere sotto il proprio limite (oltre si scorre di lato).
+    """
+    remaining, pending, widths = available, sorted(naturals, key=naturals.get), {}
+    while pending and naturals[pending[0]] <= remaining / len(pending):
+        key = pending.pop(0)
+        widths[key] = naturals[key]
+        remaining -= naturals[key]
+    share = remaining / len(pending) if pending else 0
+    for key in pending:
+        widths[key] = min(naturals[key], max(int(share), limits[key]))
+    return widths
+
+
+def library_visible(entry, filter_key, text):
+    """Come applyFilter in web/library.js: filtro sulla copertina e testo in titolo, artista, anime o file."""
+    if filter_key == "missing" and entry.get("cover") or filter_key == "present" and not entry.get("cover"):
+        return False
+    text = text.strip().lower()
+    return not text or any(text in str(entry.get(field) or "").lower() for field in ("title", "artist", "album", "file"))
+
+
+def library_values(entry, outcome=None):
+    values = ["Sì" if entry.get("cover") else "Nessuna"]
+    values += [display(entry.get(key)) for key, _, _ in LIBRARY_COLUMNS[1:-1]]
+    return (*values, LIBRARY_OUTCOMES.get(outcome["status"], outcome["status"]) if outcome else "")
+
+
+OUTCOME_VIA = {"cronologia": "riconosciuta dalla cronologia dei download", "metadati": "riconosciuta dai metadati",
+               "manuale": "scelta a mano"}
+
+
+def outcome_detail(outcome):
+    match = outcome.get("match")
+    if not match:
+        return outcome.get("message", "")
+    via = OUTCOME_VIA.get(match.get("via"), OUTCOME_VIA["metadati"])
+    return (f"{outcome.get('message', '')} Traccia: {match.get('title')} — {match.get('artist')} "
+            f"({match.get('anime')}), {via}.")
+
+
+def library_tag_fields():
+    """Campi modificabili a mano, nell'ordine delle colonne della Libreria: (chiave, etichetta)."""
+    return [(key, label) for key, label, _ in LIBRARY_COLUMNS if key in TAG_LABELS]
+
+
+def changed_tags(entry, values):
+    """Come il salvataggio in web/library.js: solo i campi cambiati, senza spazi all'inizio e alla fine."""
+    return {key: value.strip() for key, value in values.items() if value.strip() != (entry.get(key) or "")}
+
+
+def library_search_terms(entry):
+    """Come openSearch in web/library.js: titolo, artista e anime da cercare a mano per un brano della Libreria."""
+    title, artist, anime = entry.get("title") or "", entry.get("artist") or "", entry.get("album") or ""
+    # Con l'opzione "Nome anime - Nome brano" il titolo comincia con l'anime.
+    if anime and title.startswith(anime + " - "):
+        title = title[len(anime) + 3:]
+    if not title:
+        title = Path(entry.get("file") or "").stem.split(" - ")[-1]
+    return title, artist, anime
+
+
+def preview_png(image, size=PREVIEW_SIZE):
+    """Copertina ridotta in PNG per Tk, che non legge i JPEG: la conversione usa FFmpeg. None se non disponibile."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease", "-frames:v", "1",
+             "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
+            input=image, capture_output=True, timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 and result.stdout.startswith(b"\x89PNG") else None
+
+
 def write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(path.name + ".tmp")
@@ -324,12 +428,18 @@ class Settings:
         value = self.get("title_tag", "song")
         return value if value in TITLE_TAG_LABELS.values() else "song"
 
-    def columns(self):
+    def columns(self, order_key="column_order", visible_key="columns", keys=COLUMN_KEYS, default=None):
         """Ordine delle colonne e colonne visibili, ignorando le chiavi sconosciute."""
-        saved = [key for key in self.get("column_order", []) if key in COLUMN_KEYS]
-        order = list(dict.fromkeys(saved)) + [key for key in COLUMN_KEYS if key not in saved]
-        visible = [key for key in self.get("columns", []) if key in COLUMN_KEYS]
-        return order, set(visible) or {column.key for column in COLUMNS if column.visible}
+        saved = [key for key in self.get(order_key, []) if key in keys]
+        order = list(dict.fromkeys(saved)) + [key for key in keys if key not in saved]
+        visible = [key for key in self.get(visible_key, []) if key in keys]
+        if default is None:
+            default = {column.key for column in COLUMNS if column.visible}
+        return order, set(visible) or set(default)
+
+    def library_columns(self):
+        """Come columns() per la tabella della Libreria (tutte visibili se non salvate)."""
+        return self.columns("library_column_order", "library_columns", LIBRARY_COLUMN_KEYS, LIBRARY_COLUMN_KEYS)
 
 
 class ChoiceStore:
@@ -385,6 +495,7 @@ class Application(tk.Tk):
         self.title_tag = self.settings.title_tag()
         self.cover = self.settings.get("cover", True)
         self.column_order, self.visible_columns = self.settings.columns()
+        self.library_column_order, self.library_visible_columns = self.settings.library_columns()
         self.directory = tk.StringVar(value=self.settings.get("directory", str(Path.home() / "Downloads")))
         self.busy = False
         self.busy_widgets = []
@@ -397,6 +508,8 @@ class Application(tk.Tk):
         self.songs = []
         self.sort_column = None
         self.sort_ascending = True
+        # Impostato da «Ferma download»: la coda si interrompe dopo il brano in corso.
+        self.stop_download = threading.Event()
         # Scheda anison.online
         self.anison_rows = []
         self.next_url = None
@@ -406,6 +519,16 @@ class Application(tk.Tk):
         self.seasons_state = "idle"
         self.season_years = []
         self.period_map = {}
+        # Scheda Libreria
+        self.library_rows = []
+        self.library_fit_width = 0
+        self.library_loaded = False
+        self.library_directory = None
+        self.preview_image = None
+        self.preview_file = None
+        self.stop_library = threading.Event()
+        # La modifica dei metadati va attivata ogni volta (non viene salvata nelle impostazioni).
+        self.library_editing = tk.BooleanVar(value=False)
         self._build_ui()
         self.after(100, self._process_events)
 
@@ -444,6 +567,10 @@ class Application(tk.Tk):
         self.busy = busy
         for widget, idle_state in self.busy_widgets:
             widget.configure(state="disabled" if busy else idle_state)
+        if hasattr(self, "edit_tags_button"):
+            # Attivo solo con la modifica dei metadati abilitata.
+            self.edit_tags_button.configure(state="normal" if self.library_editing.get() and not busy
+                                            else "disabled")
         self.more_button.configure(state="normal" if self.next_url and not busy else "disabled")
 
     def run_task(self, work, on_done, on_error):
@@ -518,10 +645,13 @@ class Application(tk.Tk):
         self.notebook.pack(fill="both", expand=True)
         search_tab = ttk.Frame(self.notebook, padding=8)
         anison_tab = ttk.Frame(self.notebook, padding=8)
+        library_tab = ttk.Frame(self.notebook, padding=8)
         self.notebook.add(search_tab, text="AnisongDB")
         self.notebook.add(anison_tab, text="anison.online")
+        self.notebook.add(library_tab, text="Libreria")
         self._build_search_tab(search_tab)
         self._build_anison_tab(anison_tab)
+        self._build_library_tab(library_tab)
         destination = ttk.Frame(frame)
         destination.pack(fill="x", pady=(10, 0))
         ttk.Label(destination, text="Cartella di destinazione:").pack(side="left")
@@ -531,7 +661,7 @@ class Application(tk.Tk):
                   "delle autorizzazioni necessarie.", foreground="#6e7781").pack(anchor="w", pady=(6, 0))
         self.notebook.bind("<<NotebookTabChanged>>", self.tab_changed)
         tab = self.settings.get("tab", 0)
-        self.notebook.select(tab if tab in (0, 1) else 0)
+        self.notebook.select(tab if tab in (0, 1, 2) else 0)
         self.set_busy(False)
         self.query_entry.focus_set()
 
@@ -544,6 +674,9 @@ class Application(tk.Tk):
                 pass   # la scheda scelta non viene ricordata
         if index == 1 and self.anison_source() in PERIOD_SOURCES:
             self.load_seasons()
+        # L'elenco della libreria viene letto la prima volta che la scheda viene aperta.
+        if index == 2 and not self.library_loaded and not self.busy:
+            self.load_library()
 
     def choose_directory(self):
         selected = filedialog.askdirectory(initialdir=self.directory.get(), parent=self)
@@ -609,6 +742,9 @@ class Application(tk.Tk):
         bottom.pack(fill="x")
         ttk.Label(bottom, textvariable=self.search_status, wraplength=850).pack(side="left", fill="x", expand=True)
         self.register_busy(ttk.Button(bottom, text="Scarica selezionati", command=self.start_download)).pack(side="right")
+        self.download_stop_button = ttk.Button(bottom, text="Ferma download", command=self.request_stop_download,
+                                               state="disabled")
+        self.download_stop_button.pack(side="right", padx=(0, 8))
         ttk.Label(parent, text="Doppio clic su una riga per i dettagli; tasto destro per ascoltare o aprire i "
                   "collegamenti. Ctrl/Maiusc + clic per selezionare più tracce.",
                   foreground="#6e7781").pack(anchor="w", pady=(4, 0))
@@ -701,25 +837,64 @@ class Application(tk.Tk):
         self.columns_button.configure(text=f"Colonne ({len(shown)}/{len(COLUMNS)})")
 
     def show_columns(self):
-        dialog = self.new_dialog("Colonne visibili")
-        frame = ttk.Frame(dialog, padding=16)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="Scegli le colonne da mostrare e usa le frecce per riordinarle.",
-                  wraplength=360).pack(anchor="w")
-        rows = ttk.Frame(frame)
-        rows.pack(fill="both", pady=8)
-        labels = {column.key: column.label for column in COLUMNS}
-
         def save():
             self.save_settings(columns=[key for key in self.column_order if key in self.visible_columns],
                                column_order=self.column_order)
             self.apply_columns()
+        self.columns_dialog(self.column_order, self.visible_columns, {column.key: column.label for column in COLUMNS},
+                            save, "Scegli le colonne da mostrare e usa le frecce per riordinarle.")
+
+    def apply_library_columns(self):
+        shown = [key for key in self.library_column_order if key in self.library_visible_columns]
+        self.library_table.configure(displaycolumns=[*shown, "outcome"])
+        self.library_columns_button.configure(text=f"Colonne ({len(shown)}/{len(LIBRARY_COLUMN_KEYS)})")
+        self.fit_library_columns()
+
+    def fit_library_columns(self):
+        """Allarga le colonne visibili della Libreria per usare tutto lo spazio della tabella (Esito escluso)."""
+        table = self.library_table
+        self.library_fit_width = table.winfo_width()
+        available = self.library_fit_width - 4
+        if available <= 1:
+            return   # tabella non ancora disegnata: si ricalcola con <Configure>
+        body, heading = tkfont.nametofont("TkDefaultFont"), tkfont.nametofont("TkHeadingFont")
+        shown = [key for key in self.library_column_order if key in self.library_visible_columns]
+        rows = [table.item(item, "values") for item in table.get_children()]
+        index = {key: position for position, (key, _, _) in enumerate(LIBRARY_COLUMNS)}
+        naturals = {}
+        for key in shown:
+            texts = {str(values[index[key]]) for values in rows if len(values) > index[key]}
+            naturals[key] = max([heading.measure(table.heading(key, "text")), *map(body.measure, texts)]) + 20
+        limits = {key: width for key, _, width in LIBRARY_COLUMNS}
+        widths = fit_column_widths(naturals, available - limits["outcome"], limits)
+        for key, width in widths.items():
+            table.column(key, width=max(int(width), 40))
+
+    def show_library_columns(self):
+        def save():
+            self.save_settings(library_columns=[key for key in self.library_column_order
+                                                if key in self.library_visible_columns],
+                               library_column_order=self.library_column_order)
+            self.apply_library_columns()
+        labels = {key: label for key, label, _ in LIBRARY_COLUMNS}
+        self.columns_dialog(self.library_column_order, self.library_visible_columns, labels, save,
+                            "Scegli le colonne da mostrare e usa le frecce per riordinarle; "
+                            "la colonna Esito resta sempre visibile e in fondo.")
+
+    def columns_dialog(self, column_order, visible_columns, labels, save, text):
+        """Finestra per scegliere e riordinare le colonne; modifica sul posto column_order e visible_columns."""
+        dialog = self.new_dialog("Colonne visibili")
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=text, wraplength=360).pack(anchor="w")
+        rows = ttk.Frame(frame)
+        rows.pack(fill="both", pady=8)
 
         def toggle(key, variable):
             if variable.get():
-                self.visible_columns.add(key)
-            elif len(self.visible_columns) > 1:
-                self.visible_columns.discard(key)
+                visible_columns.add(key)
+            elif len(visible_columns) > 1:
+                visible_columns.discard(key)
             else:
                 variable.set(True)
                 messagebox.showwarning("Colonne", "Deve restare visibile almeno una colonna.", parent=dialog)
@@ -727,17 +902,16 @@ class Application(tk.Tk):
             save()
 
         def move(key, step):
-            index = self.column_order.index(key)
-            order = self.column_order
-            order[index], order[index + step] = order[index + step], order[index]
+            index = column_order.index(key)
+            column_order[index], column_order[index + step] = column_order[index + step], column_order[index]
             save()
             render()
 
         def render():
             for child in rows.winfo_children():
                 child.destroy()
-            for index, key in enumerate(self.column_order):
-                variable = tk.BooleanVar(value=key in self.visible_columns)
+            for index, key in enumerate(column_order):
+                variable = tk.BooleanVar(value=key in visible_columns)
                 ttk.Checkbutton(rows, text=labels[key], variable=variable,
                                 command=lambda k=key, v=variable: toggle(k, v)).grid(row=index, column=0, sticky="w")
                 up = ttk.Button(rows, text="↑", width=3, command=lambda k=key: move(k, -1))
@@ -746,7 +920,7 @@ class Application(tk.Tk):
                 down.grid(row=index, column=2)
                 if index == 0:
                     up.state(["disabled"])
-                if index == len(self.column_order) - 1:
+                if index == len(column_order) - 1:
                     down.state(["disabled"])
             rows.columnconfigure(0, weight=1)
         render()
@@ -854,8 +1028,11 @@ class Application(tk.Tk):
 
         def work():
             errors = []
-            completed = skipped = 0
+            completed = skipped = processed = 0
             for index, (number, song) in enumerate(available, 1):
+                if self.stop_download.is_set():
+                    break
+                processed += 1
                 title = str(song.get("songName") or "Senza titolo")
                 self.ui(self.start_progress, self.search_status, f"Download {index}/{len(available)}: {title}")
                 try:
@@ -868,19 +1045,33 @@ class Application(tk.Tk):
                 except Exception as exc:
                     errors.append(f"{title}: {exc}")
                 self.ui(self.refresh_history)
-            return completed, skipped, errors
+            return completed, skipped, processed, errors
 
         def done(result):
-            completed, skipped, errors = result
-            summary = (f"Download terminati: {completed} scaricati, {skipped} saltati perché già presenti, "
-                       f"{len(errors)} non riusciti (su {len(available)})"
+            self.download_stop_button.configure(state="disabled")
+            completed, skipped, processed, errors = result
+            stopped = processed < len(available)
+            summary = (f"{'Download interrotti' if stopped else 'Download terminati'}: {completed} scaricati, "
+                       f"{skipped} saltati perché già presenti, {len(errors)} non riusciti (su {len(available)}"
+                       f"{f'; {len(available) - processed} non scaricati' if stopped else ''})"
                        f"{f'; {unavailable} tracce senza file ignorate' if unavailable else ''}. "
                        "Dettagli nella cronologia.")
             self.search_status.set(summary)
             if errors:
                 messagebox.showerror("Download", summary + "\n\n" + "\n".join(errors), parent=self)
             self.show_history()
-        self.run_task(work, done, self.search_failed)
+
+        def failed(exc):
+            self.download_stop_button.configure(state="disabled")
+            self.search_failed(exc)
+        self.stop_download.clear()
+        self.run_task(work, done, failed)
+        self.download_stop_button.configure(state="normal")
+
+    def request_stop_download(self):
+        self.stop_download.set()
+        self.download_stop_button.configure(state="disabled")
+        self.search_status.set("Interruzione dei download dopo il brano in corso...")
 
     # --- Finestre condivise --------------------------------------------------------------------
 
@@ -1358,17 +1549,31 @@ class Application(tk.Tk):
     def open_choice_dialog(self, state):
         """Candidati trovati automaticamente e ricerca manuale su AnisongDB per un brano di anison.online."""
         song = state["song"]
+        details = f" ({song.get('anime')}{', ' + song['type'] if song.get('type') else ''})" if song.get("anime") else ""
+
+        def use(candidate):
+            self.use_candidate(state, candidate, "scelta" if candidate["score"] is not None else "manuale")
+        self.track_search_dialog(
+            f"Brano su anison.online: {song.get('title') or '—'} — {song.get('artist') or '—'}{details}",
+            reference=song, fields=(strip_brackets(song.get("title")) or song.get("title") or "", song.get("anime") or "", ""),
+            hint=f" Artista su anison.online: {song['artist']}." if song.get("artist") else "",
+            candidates=state["candidates"] or [], current=chosen(state), on_use=use,
+            usable=has_source, unusable_message="Nessun file disponibile per questa traccia.",
+            extra=("Nessuna (non scaricare)", lambda: self.exclude_song(state)))
+
+    def track_search_dialog(self, heading, reference, fields, hint, candidates, current, on_use, usable,
+                            unusable_message, extra=None):
+        """Finestra di ricerca manuale su AnisongDB (schede anison.online e Libreria).
+
+        reference ({"title", "artist"}) ordina i risultati per somiglianza; on_use riceve il candidato scelto,
+        usable(traccia) dice se si può scegliere; extra è un pulsante facoltativo (testo, funzione)."""
         dialog = self.new_dialog("Scegli la traccia su AnisongDB")
         frame = ttk.Frame(dialog, padding=12)
         frame.pack(fill="both", expand=True)
-        details = f" ({song.get('anime')}{', ' + song['type'] if song.get('type') else ''})" if song.get("anime") else ""
-        ttk.Label(frame, text=f"Brano su anison.online: {song.get('title') or '—'} — {song.get('artist') or '—'}"
-                  f"{details}", font=self.bold, wraplength=960).pack(anchor="w")
+        ttk.Label(frame, text=heading, font=self.bold, wraplength=960).pack(anchor="w")
         form = ttk.Frame(frame)
         form.pack(fill="x", pady=8)
-        title = tk.StringVar(value=strip_brackets(song.get("title")) or song.get("title") or "")
-        anime = tk.StringVar(value=song.get("anime") or "")
-        artist = tk.StringVar()
+        title, anime, artist = (tk.StringVar(value=value) for value in fields)
         and_logic = tk.BooleanVar(value=True)
         for column, (label, variable) in enumerate((("Titolo", title), ("Anime", anime), ("Artista", artist))):
             ttk.Label(form, text=label).grid(row=0, column=column * 2, sticky="w")
@@ -1380,12 +1585,11 @@ class Application(tk.Tk):
         search_button.grid(row=0, column=6)
         ttk.Checkbutton(form, text="Devono corrispondere tutti i campi compilati (altrimenti basta uno)",
                         variable=and_logic).grid(row=1, column=0, columnspan=7, sticky="w", pady=(4, 0))
-        hint = f" Artista su anison.online: {song['artist']}." if song.get("artist") else ""
         ttk.Label(frame, text="Usa una o più voci e svuota quelle che non servono; basta una parte del nome. Durante "
                   "le partite classificate di AMQ, AnisongDB permette solo la ricerca per anime." + hint,
                   foreground="#6e7781", wraplength=960).pack(anchor="w")
         status = tk.StringVar(value="Candidati trovati automaticamente: scegli quello giusto oppure cerca a mano."
-                              if state["candidates"] else "Modifica i campi e premi Cerca.")
+                              if candidates else "Modifica i campi e premi Cerca.")
         ttk.Label(frame, textvariable=status, wraplength=960).pack(anchor="w", pady=(6, 0))
         table_frame = ttk.Frame(frame)
         table_frame.pack(fill="both", expand=True, pady=8)
@@ -1400,7 +1604,6 @@ class Application(tk.Tk):
         table.tag_configure("unavailable", foreground="#8c959f")
         add_scrollbars(table_frame, table)
         shown = []
-        current = chosen(state)
 
         def fill(candidates):
             shown[:] = candidates[:MAX_MANUAL_RESULTS]
@@ -1408,7 +1611,7 @@ class Application(tk.Tk):
             for index, candidate in enumerate(shown):
                 item = candidate["song"]
                 tags = ("current",) if current and candidate_id(candidate) == candidate_id(current) else \
-                    () if has_source(item) else ("unavailable",)
+                    () if usable(item) else ("unavailable",)
                 score = candidate["score"]
                 table.insert("", "end", iid=str(index), tags=tags, values=(
                     f"{round(score * 100)}%" if isinstance(score, (int, float)) else "—",
@@ -1418,7 +1621,7 @@ class Application(tk.Tk):
                 if "current" in tags:
                     table.selection_set(str(index))
                     table.see(str(index))
-        fill(state["candidates"] or [])
+        fill(candidates)
 
         def selected():
             item = next(iter(table.selection()), "")
@@ -1453,7 +1656,8 @@ class Application(tk.Tk):
                 status.set(f"Ricerca non riuscita: {error}")
                 return
             results = sorted(({"score": None, "song": item} for item in songs),
-                             key=lambda candidate: relevance(song, candidate["song"]), reverse=True)
+                             key=lambda candidate: relevance(reference, candidate["song"]) + usable(candidate["song"]) / 2,
+                             reverse=True)
             fill(results)
             status.set(f"{len(results)} risultati{f' (mostrati i primi {MAX_MANUAL_RESULTS})' if len(results) > MAX_MANUAL_RESULTS else ''}: "
                        "scegli la traccia giusta e premi «Usa questa traccia»." if results
@@ -1463,15 +1667,15 @@ class Application(tk.Tk):
             candidate = selected()
             if candidate is None:
                 return
-            if not has_source(candidate["song"]):
-                messagebox.showwarning("Traccia AnisongDB", "Nessun file disponibile per questa traccia.", parent=dialog)
+            if not usable(candidate["song"]):
+                messagebox.showwarning("Traccia AnisongDB", unusable_message, parent=dialog)
                 return
-            self.use_candidate(state, candidate, "scelta" if candidate["score"] is not None else "manuale")
             dialog.destroy()
+            on_use(candidate)
 
-        def exclude():
-            self.exclude_song(state)
+        def other():
             dialog.destroy()
+            extra[1]()
 
         def info():
             candidate = selected()
@@ -1494,7 +1698,8 @@ class Application(tk.Tk):
         ttk.Button(buttons, text="Ascolta nel browser", command=play).pack(side="left", padx=(8, 0))
         ttk.Button(buttons, text="Chiudi", command=dialog.destroy).pack(side="right")
         ttk.Button(buttons, text="Usa questa traccia", command=use).pack(side="right", padx=(0, 8))
-        ttk.Button(buttons, text="Nessuna (non scaricare)", command=exclude).pack(side="right", padx=(0, 8))
+        if extra:
+            ttk.Button(buttons, text=extra[0], command=other).pack(side="right", padx=(0, 8))
         self.show_dialog(dialog, size=(1000, 560), modal=True)
 
     def _match_states(self, states, label):
@@ -1528,7 +1733,9 @@ class Application(tk.Tk):
     def request_stop_matching(self):
         self.stop_matching.set()
         self.stop_button.configure(state="disabled")
-        self.anison_status.set("Interruzione della ricerca dopo il brano in corso...")
+        # Lo stesso pulsante ferma la ricerca o i download: il testo indica cosa è in corso.
+        what = "dei download" if str(self.stop_button.cget("text")) == "Ferma download" else "della ricerca"
+        self.anison_status.set(f"Interruzione {what} dopo il brano in corso...")
 
     def start_matching(self):
         if self.busy:
@@ -1570,7 +1777,7 @@ class Application(tk.Tk):
             self.anison_failed(exc)
         self.stop_matching.clear()
         self.run_task(lambda: self._match_states(pending, "Ricerca su AnisongDB"), done, failed)
-        self.stop_button.configure(state="normal")
+        self.stop_button.configure(state="normal", text="Ferma ricerca")
 
     def anison_failed(self, exc):
         self.anison_status.set("Operazione non riuscita.")
@@ -1590,11 +1797,15 @@ class Application(tk.Tk):
         title_tag, cover = self.title_tag, self.cover
 
         def work():
-            self.stop_matching.clear()
             failures, _ = self._match_states([state for state in states if state["candidates"] is None],
                                              "Ricerca su AnisongDB")
-            counts = {"completed": 0, "skipped": 0, "unresolved": 0, "excluded": 0, "disabled": 0}
+            self.ui(self.stop_button.configure, {"text": "Ferma download"})
+            counts = {"completed": 0, "skipped": 0, "unresolved": 0, "excluded": 0, "disabled": 0, "processed": 0}
             for index, state in enumerate(states, 1):
+                # Interrotto durante la ricerca o i download: i brani restanti non vengono scaricati.
+                if self.stop_matching.is_set():
+                    break
+                counts["processed"] += 1
                 candidate = chosen(state)
                 if not candidate:
                     if state["status"] == "esclusa":
@@ -1618,18 +1829,403 @@ class Application(tk.Tk):
             return counts, failures
 
         def done(result):
+            self.stop_button.configure(state="disabled", text="Ferma ricerca")
             counts, failures = result
-            summary = (f"Download terminati: {counts['completed']} scaricati, {counts['skipped']} saltati perché già "
+            stopped = counts["processed"] < len(states)
+            summary = (f"{'Download interrotti' if stopped else 'Download terminati'}: {counts['completed']} scaricati, "
+                       f"{counts['skipped']} saltati perché già "
                        f"presenti, {counts['unresolved']} da verificare (scegli la traccia con doppio clic e riprova), "
                        f"{counts['excluded']} esclusi, {len(failures)} non riusciti"
                        + (f", {counts['disabled']} non cercati perché AnisongDB ha disattivato la ricerca "
                           "(riprova più tardi)" if counts["disabled"] else "")
-                       + f" (su {len(states)}).")
+                       + f" (su {len(states)}"
+                       + (f"; {len(states) - counts['processed']} non elaborati" if stopped else "") + ").")
             self.anison_status.set(summary)
             if failures:
                 messagebox.showerror("Download", summary + "\n\n" + "\n".join(failures), parent=self)
             self.show_history()
-        self.run_task(work, done, self.anison_failed)
+
+        def failed(exc):
+            self.stop_button.configure(state="disabled", text="Ferma ricerca")
+            self.anison_failed(exc)
+        self.stop_matching.clear()
+        self.run_task(work, done, failed)
+        self.stop_button.configure(state="normal", text="Ferma ricerca")
+
+    # --- Scheda Libreria -----------------------------------------------------------------------
+
+    def _build_library_tab(self, parent):
+        self.library_filter_labels = {label: key for key, label in LIBRARY_FILTERS}
+        self.library_filter = tk.StringVar(value=LIBRARY_FILTERS[0][1])
+        self.library_query = tk.StringVar()
+        self.library_count = tk.StringVar(value="Elenco non ancora caricato")
+        self.library_status = tk.StringVar(
+            value="Per i brani senza copertina la traccia viene riconosciuta su AnisongDB (dalla cronologia dei "
+                  "download o dai metadati) e la copertina dell'anime viene presa da AniList o Kitsu.")
+        form = ttk.Frame(parent)
+        form.pack(fill="x")
+        ttk.Label(form, text="Filtra:").pack(side="left")
+        ttk.Entry(form, textvariable=self.library_query).pack(side="left", fill="x", expand=True, padx=8)
+        self.library_query.trace_add("write", lambda *args: self.render_library())
+        ttk.Label(form, text="Mostra:").pack(side="left")
+        filter_box = self.register_busy(ttk.Combobox(form, textvariable=self.library_filter, state="readonly", width=18,
+                                                     values=[label for _, label in LIBRARY_FILTERS]), "readonly")
+        filter_box.pack(side="left", padx=(4, 0))
+        filter_box.bind("<<ComboboxSelected>>", lambda event: self.render_library())
+        self.register_busy(ttk.Button(form, text="Aggiorna", command=self.load_library)).pack(side="left", padx=(8, 0))
+        self.library_columns_button = ttk.Button(form, text="Colonne", command=self.show_library_columns)
+        self.library_columns_button.pack(side="left", padx=(8, 0))
+        ttk.Button(form, text="Cronologia", command=self.show_history).pack(side="left", padx=(8, 0))
+
+        actions = ttk.Frame(parent)
+        actions.pack(fill="x", pady=(8, 0))
+        ttk.Label(actions, textvariable=self.library_count).pack(side="left")
+        self.register_busy(ttk.Button(actions, text="Aggiungi copertine mancanti",
+                                      command=self.add_missing_covers)).pack(side="right")
+        self.library_stop_button = ttk.Button(actions, text="Ferma copertine", command=self.request_stop_library,
+                                              state="disabled")
+        self.library_stop_button.pack(side="right", padx=(0, 8))
+        self.register_busy(ttk.Button(actions, text="Aggiungi copertina ai selezionati",
+                                      command=self.add_selected_covers)).pack(side="right", padx=(0, 8))
+        self.register_busy(ttk.Button(actions, text="Cerca traccia...",
+                                      command=self.search_library_track)).pack(side="right", padx=(0, 8))
+        self.edit_tags_button = ttk.Button(actions, text="Modifica metadati...", command=self.edit_library_tags,
+                                           state="disabled")
+        self.edit_tags_button.pack(side="right", padx=(0, 8))
+        self.register_busy(ttk.Checkbutton(actions, text="Abilita modifica metadati", style="Toolbutton",
+                                           variable=self.library_editing, command=self.toggle_library_editing)
+                           ).pack(side="right", padx=(0, 8))
+
+        content = ttk.Frame(parent)
+        content.pack(fill="both", expand=True, pady=8)
+        table_frame = ttk.Frame(content)
+        table_frame.pack(side="left", fill="both", expand=True)
+        self.library_table = ttk.Treeview(table_frame, columns=[column[0] for column in LIBRARY_COLUMNS],
+                                          show="headings", selectmode="extended")
+        for name, title, width in LIBRARY_COLUMNS:
+            self.library_table.heading(name, text=title)
+            self.library_table.column(name, width=width, minwidth=40, stretch=False)
+        self.library_table.tag_configure("missing", foreground="#9a6700")
+        for status, color in OUTCOME_COLORS.items():
+            self.library_table.tag_configure(status, foreground=color)
+        add_scrollbars(table_frame, self.library_table)
+        self.apply_library_columns()
+        # Solo quando cambia la larghezza, così ridimensionare le colonne non fa ripartire il calcolo.
+        self.library_table.bind("<Configure>", lambda event: event.width != self.library_fit_width
+                                and self.fit_library_columns())
+        self.library_table.bind("<<TreeviewSelect>>", lambda event: self.show_library_preview())
+        self.library_table.bind("<Double-1>", lambda event: self.library_table.identify_row(event.y)
+                                and self.add_selected_covers())
+
+        preview = ttk.LabelFrame(content, text="Copertina e metadati", padding=8, width=PREVIEW_SIZE + 40)
+        preview.pack(side="left", fill="y", padx=(8, 0))
+        preview.pack_propagate(False)
+        self.preview_label = ttk.Label(preview, text="Seleziona un brano.", anchor="center", justify="center",
+                                       wraplength=PREVIEW_SIZE)
+        self.preview_label.pack(fill="x")
+        self.preview_text = ttk.Label(preview, text="", justify="left", wraplength=PREVIEW_SIZE)
+        self.preview_text.pack(fill="x", pady=(8, 0))
+
+        ttk.Label(parent, textvariable=self.library_status, wraplength=1000).pack(anchor="w")
+        ttk.Label(parent, text="Doppio clic su un brano senza copertina per aggiungerla; Ctrl/Maiusc + clic per "
+                  "selezionarne più di uno. «Cerca traccia...» sceglie a mano la traccia se non viene riconosciuta "
+                  "o la copertina è sbagliata. L'elenco mostra i file MP3 e AAC della cartella di destinazione.",
+                  foreground="#6e7781").pack(anchor="w", pady=(4, 0))
+
+    def load_library(self):
+        if self.busy:
+            return
+        directory = self.checked_directory()
+        if directory is None:
+            return
+        self.library_status.set("Lettura della cartella...")
+
+        def done(entries):
+            self.library_rows = [{"entry": entry, "outcome": None, "iid": str(index)}
+                                 for index, entry in enumerate(entries)]
+            self.library_loaded = True
+            self.library_directory = directory
+            self.render_library()
+            self.show_library_preview()
+            self.library_status.set("Seleziona i brani senza copertina e usa «Aggiungi copertina ai selezionati», "
+                                    "oppure «Aggiungi copertine mancanti» per tutti quelli mostrati."
+                                    if entries else "La cartella non contiene brani MP3 o AAC.")
+
+        def failed(exc):
+            self.library_status.set("Lettura della cartella non riuscita.")
+            messagebox.showerror("Libreria", str(exc), parent=self)
+        self.run_task(lambda: list_library(directory), done, failed)
+
+    def visible_library_rows(self):
+        filter_key = self.library_filter_labels.get(self.library_filter.get(), "")
+        return [state for state in self.library_rows
+                if library_visible(state["entry"], filter_key, self.library_query.get())]
+
+    def render_library(self):
+        selection = set(self.library_table.selection())
+        self.library_table.delete(*self.library_table.get_children())
+        visible = self.visible_library_rows()
+        for state in visible:
+            self.library_table.insert("", "end", iid=state["iid"])
+            self.render_library_row(state)
+        self.library_table.selection_set([state["iid"] for state in visible if state["iid"] in selection])
+        self.fit_library_columns()
+        missing = sum(1 for state in self.library_rows if not state["entry"].get("cover"))
+        shown = f" · {len(visible)} mostrati" if len(visible) != len(self.library_rows) else ""
+        self.library_count.set(f"{len(self.library_rows)} brani, {missing} senza copertina{shown}"
+                               if self.library_loaded else "Elenco non ancora caricato")
+
+    def render_library_row(self, state):
+        if not self.library_table.exists(state["iid"]):
+            return
+        outcome = state["outcome"]
+        tag = outcome["status"] if outcome else "" if state["entry"].get("cover") else "missing"
+        self.library_table.item(state["iid"], values=library_values(state["entry"], outcome), tags=(tag,))
+        if state["iid"] == self.library_table.focus():
+            self.show_library_preview()
+
+    def focused_library_row(self):
+        item = self.library_table.focus() or next(iter(self.library_table.selection()), "")
+        return self.library_rows[int(item)] if item else None
+
+    def show_library_preview(self):
+        state = self.focused_library_row()
+        if state is None:
+            self.preview_file = None
+            self.preview_image = None
+            self.preview_label.configure(image="", text="Seleziona un brano.")
+            self.preview_text.configure(text="")
+            return
+        entry = state["entry"]
+        lines = [f"{label}: {display(entry.get(key))}" for key, label, _ in LIBRARY_COLUMNS[1:-1]]
+        lines.append(f"Dimensione: {entry.get('size', 0) / 1048576:.1f} MB")
+        if entry.get("error"):
+            lines.append(entry["error"])
+        if state["outcome"]:
+            lines.append(f"Esito: {outcome_detail(state['outcome'])}")
+        self.preview_text.configure(text="\n".join(lines))
+        if self.preview_file == (entry["file"], entry.get("cover")):
+            return
+        self.preview_file = (entry["file"], entry.get("cover"))
+        self.preview_image = None
+        if not entry.get("cover"):
+            self.preview_label.configure(image="", text="Nessuna copertina")
+            return
+        self.preview_label.configure(image="", text="Caricamento della copertina...")
+        directory, key = self.library_directory, self.preview_file
+
+        def worker():
+            try:
+                cover = file_cover(directory, entry["file"])
+                data = preview_png(cover[0]) if cover else None
+            except (OSError, ValueError):
+                cover, data = None, None
+            self.ui(self._preview_loaded, key, cover, data)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _preview_loaded(self, key, cover, data):
+        if key != self.preview_file:
+            return   # nel frattempo è stato selezionato un altro brano
+        if data is None and cover and cover[1] == "image/png":
+            data = cover[0]   # senza FFmpeg Tk mostra comunque i PNG, a dimensione intera
+        try:
+            image = tk.PhotoImage(data=data) if data else None
+        except tk.TclError:
+            image = None
+        if image is None:
+            self.preview_label.configure(image="", text="Copertina presente (anteprima non disponibile: serve FFmpeg)"
+                                         if cover else "Copertina non leggibile")
+            return
+        self.preview_image = image
+        self.preview_label.configure(image=image, text="")
+
+    def request_stop_library(self):
+        self.stop_library.set()
+        self.library_stop_button.configure(state="disabled")
+        self.library_status.set("Interruzione della ricerca delle copertine dopo il brano in corso...")
+
+    def toggle_library_editing(self):
+        editing = self.library_editing.get()
+        self.edit_tags_button.configure(state="normal" if editing and not self.busy else "disabled")
+        self.library_status.set("Modifica attiva: seleziona un brano e premi «Modifica metadati...»." if editing
+                                else "Modifica dei metadati disattivata.")
+
+    def edit_library_tags(self):
+        """Modifica a mano i metadati di testo del brano selezionato (solo con la modifica abilitata)."""
+        if self.busy or not self.library_editing.get():
+            return
+        state = self.focused_library_row()
+        if state is None:
+            messagebox.showwarning("Libreria", "Seleziona un brano.", parent=self)
+            return
+        entry = state["entry"]
+        dialog = self.new_dialog("Modifica metadati")
+        frame = ttk.Frame(dialog, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=f"File: {entry['file']}", font=self.bold, wraplength=520).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        variables = {}
+        for row, (key, label) in enumerate(library_tag_fields(), 1):
+            variables[key] = tk.StringVar(value=entry.get(key) or "")
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 12))
+            field = ttk.Entry(frame, textvariable=variables[key], width=60)
+            field.grid(row=row, column=1, sticky="ew", pady=4)
+            if row == 1:
+                field.focus_set()
+        frame.columnconfigure(1, weight=1)
+        ttk.Label(frame, text="Un campo lasciato vuoto viene tolto dal file. Copertina e audio non vengono modificati.",
+                  foreground="#6e7781", wraplength=520).grid(row=len(variables) + 1, column=0, columnspan=2,
+                                                            sticky="w", pady=(8, 0))
+
+        def save():
+            tags = changed_tags(entry, {key: variable.get() for key, variable in variables.items()})
+            if not tags:
+                dialog.destroy()
+                return
+            too_long = [TAG_LABELS[key] for key, value in tags.items() if len(value) > MAX_TAG_TEXT]
+            if too_long:
+                messagebox.showerror("Metadati", f"Testo troppo lungo per: {', '.join(too_long)} "
+                                     f"(al massimo {MAX_TAG_TEXT} caratteri).", parent=dialog)
+                return
+            dialog.destroy()
+            self.save_library_tags(state, tags)
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=len(variables) + 2, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Annulla", command=dialog.destroy).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Salva", command=save).pack(side="left")
+        dialog.bind("<Return>", lambda event: save())
+        dialog.bind("<Escape>", lambda event: dialog.destroy())
+        self.show_dialog(dialog, modal=True)
+
+    def save_library_tags(self, state, tags):
+        directory, name = self.library_directory, state["entry"]["file"]
+        self.library_status.set(f"Salvataggio dei metadati di {name}...")
+
+        def done(entry):
+            state["entry"] = entry
+            self.preview_file = None
+            self.library_status.set(f"Metadati di {name} salvati.")
+            self.render_library()
+            self.show_library_preview()
+
+        def failed(exc):
+            self.library_status.set("Salvataggio dei metadati non riuscito.")
+            messagebox.showerror("Libreria", str(exc), parent=self)
+        self.run_task(lambda: write_tags(directory, name, tags), done, failed)
+
+    def search_library_track(self):
+        """Ricerca manuale della traccia del brano selezionato; la copertina presente viene sostituita."""
+        state = self.focused_library_row()
+        if state is None:
+            messagebox.showwarning("Libreria", "Seleziona un brano.", parent=self)
+            return
+        if self.busy:
+            return
+        entry = state["entry"]
+        title, artist, anime = library_search_terms(entry)
+        match = (state["outcome"] or {}).get("match")
+        current = {"score": None, "song": {"annSongId": match["annSongId"]}} if match else None
+        self.track_search_dialog(
+            f"File: {entry['file']} — {entry.get('title') or 'senza titolo'} — {entry.get('artist') or '—'}"
+            f"{f' ({anime})' if anime else ''}",
+            reference={"title": title, "artist": artist}, fields=(title, anime, ""),
+            hint=f" Artista nei metadati: {artist}." if artist else "", candidates=[], current=current,
+            on_use=lambda candidate: self.set_library_cover(state, candidate["song"]),
+            usable=lambda song: bool(song.get("linked_ids")),
+            unusable_message="La traccia non ha collegamenti ai siti dell'anime, quindi non ha una copertina.")
+
+    def set_library_cover(self, state, song):
+        directory, entry = self.library_directory, state["entry"]
+        self.library_status.set(f"Copertina di «{anime_name(song, self.language)}» per "
+                                f"{entry.get('title') or entry['file']}...")
+
+        def done(result):
+            state["outcome"] = result
+            if result["status"] == COVER_ADDED:
+                entry["cover"] = True
+                self.preview_file = None   # la copertina è cambiata: l'anteprima va riletta
+            self.library_status.set(f"{entry.get('title') or entry['file']}: {result['message']}")
+            self.render_library()
+            self.show_library_preview()
+
+        def failed(exc):
+            self.library_status.set("Operazione non riuscita.")
+            messagebox.showerror("Libreria", str(exc), parent=self)
+        self.run_task(lambda: set_cover(directory, entry["file"], song["annSongId"]), done, failed)
+
+    def add_selected_covers(self):
+        selection = set(self.library_table.selection())
+        states = [state for state in self.library_rows if state["iid"] in selection]
+        if not states:
+            messagebox.showwarning("Libreria", "Seleziona almeno un brano.", parent=self)
+            return
+        self.start_adding_covers([state for state in states if not state["entry"].get("cover")], len(states))
+
+    def add_missing_covers(self):
+        if not self.library_loaded:
+            self.load_library()
+            return
+        states = [state for state in self.visible_library_rows() if not state["entry"].get("cover")]
+        self.start_adding_covers(states, len(states))
+
+    def _add_covers(self, states, directory):
+        """Aggiunge le copertine nel thread di lavoro; restituisce conteggi, errori, brani elaborati e
+        l'eventuale messaggio di ricerca disattivata su AnisongDB, che interrompe l'operazione."""
+        counts = dict.fromkeys(LIBRARY_OUTCOMES, 0)
+        failures = []
+        for index, state in enumerate(states):
+            if index:
+                time.sleep(1)   # AnisongDB rifiuta le richieste troppo ravvicinate
+            if self.stop_library.is_set():
+                return counts, failures, index, None
+            entry = state["entry"]
+            self.ui(self.library_status.set, f"Copertine {index + 1}/{len(states)}: {entry.get('title') or entry['file']}")
+            try:
+                result = add_cover(directory, entry["file"], self.history)
+            except SearchDisabled as exc:
+                return counts, failures, index, str(exc)
+            except Exception as exc:
+                result = {"status": "errore", "message": str(exc), "match": None}
+                failures.append(f"{entry['file']}: {exc}")
+            state["outcome"] = result
+            if result["status"] in (COVER_ADDED, COVER_PRESENT):
+                entry["cover"] = True
+            counts[result["status"] if result["status"] in counts else "errore"] += 1
+            self.ui(self.render_library_row, state)
+        return counts, failures, len(states), None
+
+    def start_adding_covers(self, states, selected):
+        if self.busy:
+            return
+        if not states:
+            self.library_status.set(f"Nessun brano senza copertina tra i {selected} indicati." if selected
+                                    else "Nessun brano senza copertina tra quelli mostrati.")
+            return
+        directory = self.library_directory
+
+        def done(result):
+            self.library_stop_button.configure(state="disabled")
+            counts, failures, processed, disabled = result
+            stopped = processed < len(states)
+            summary = (f"{'Operazione interrotta' if stopped else 'Operazione terminata'}: "
+                       f"{counts['aggiunta']} copertine aggiunte, {counts['traccia non trovata']} brani non "
+                       f"riconosciuti su AnisongDB, {counts['copertina non trovata']} senza copertina disponibile, "
+                       f"{counts['errore']} non riusciti (su {processed}"
+                       f"{f' elaborati, {len(states) - processed} non elaborati' if stopped else ''}). "
+                       "Seleziona un brano per vedere l'esito.")
+            self.library_status.set(summary)
+            self.render_library()
+            if disabled or failures:
+                messagebox.showerror("Libreria", "\n".join(filter(None, [disabled, *failures])), parent=self)
+
+        def failed(exc):
+            self.library_stop_button.configure(state="disabled")
+            self.library_status.set("Operazione non riuscita.")
+            messagebox.showerror("Libreria", str(exc), parent=self)
+        self.stop_library.clear()
+        self.run_task(lambda: self._add_covers(states, directory), done, failed)
+        self.library_stop_button.configure(state="normal")
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
   <script id="saved-settings" type="application/json">{}</script>
   <script src="/app.js" defer></script>
   <script src="/anison.js" defer></script>
+  <script src="/library.js" defer></script>
 </head>
 <body>
   <main>
@@ -20,6 +21,7 @@
     <nav class="tabs" role="tablist" aria-label="Interfaccia di ricerca">
       <button type="button" role="tab" id="tab-anisongdb" aria-controls="panel-anisongdb" aria-selected="true">AnisongDB</button>
       <button type="button" role="tab" id="tab-anison" aria-controls="panel-anison" aria-selected="false" tabindex="-1">anison.online</button>
+      <button type="button" role="tab" id="tab-library" aria-controls="panel-library" aria-selected="false" tabindex="-1">Libreria</button>
     </nav>
     <div id="panel-anisongdb" role="tabpanel" aria-labelledby="tab-anisongdb">
     <form id="search-form" class="search">
@@ -60,6 +62,7 @@
         <div><h2 id="results-title">Risultati</h2><p id="count">Nessuna ricerca effettuata</p></div>
         <div class="result-actions">
           <button id="columns-button" type="button">Colonne</button>
+          <button id="download-stop" type="button" hidden>Ferma download</button>
           <button id="download" type="button" disabled>Scarica selezionati</button>
         </div>
       </div>
@@ -140,6 +143,41 @@
         <div id="anison-errors" class="errors" role="alert"></div>
       </section>
     </div>
+    <div id="panel-library" role="tabpanel" aria-labelledby="tab-library" hidden>
+      <form id="library-form" class="search">
+        <label class="query">Filtra
+          <input id="library-query" type="search" placeholder="Titolo, artista, anime o nome del file..." maxlength="500">
+        </label>
+        <label>Mostra
+          <select id="library-filter">
+            <option value="">Tutti i brani</option>
+            <option value="missing">Senza copertina</option>
+            <option value="present">Con copertina</option>
+          </select>
+        </label>
+        <button id="library-refresh" type="submit">Aggiorna</button>
+        <button class="history-button" type="button">Cronologia</button>
+      </form>
+      <section aria-labelledby="library-title">
+        <div class="section-header">
+          <div><h2 id="library-title">Brani nella cartella dei download</h2><p id="library-count" class="count">Elenco non ancora caricato</p></div>
+          <div class="result-actions">
+            <button id="library-columns-button" type="button">Colonne</button>
+            <button id="library-edit" type="button" class="toggle" aria-pressed="false" disabled>Abilita modifica metadati</button>
+            <button id="library-stop" type="button" hidden>Ferma copertine</button>
+            <button id="library-add-all" type="button" disabled>Aggiungi copertine mancanti</button>
+          </div>
+        </div>
+        <p id="library-status" class="status" role="status" aria-live="polite">Per i brani senza copertina la traccia viene riconosciuta su AnisongDB (dalla cronologia dei download o dai metadati) e la copertina dell'anime viene presa da AniList o Kitsu, come durante il download.</p>
+        <div class="table-wrap results-wrap">
+          <table id="library-table" class="results-table">
+            <thead><tr id="library-header"></tr></thead>
+            <tbody id="library-results"></tbody>
+          </table>
+        </div>
+        <div id="library-errors" class="errors" role="alert"></div>
+      </section>
+    </div>
     <dialog id="history-dialog" aria-labelledby="history-title">
       <div class="section-header">
         <div><h2 id="history-title">Cronologia download</h2><p id="history-summary">Caricamento...</p></div>
@@ -164,6 +202,27 @@
           <tbody id="history"></tbody>
         </table>
       </div>
+    </dialog>
+    <dialog id="tags-dialog" aria-labelledby="tags-title">
+      <form id="tags-form">
+        <h2 id="tags-title">Modifica metadati</h2>
+        <p id="tags-file" class="count"></p>
+        <div class="tags-fields">
+          <label>Titolo <input id="tag-title" type="text" maxlength="1000"></label>
+          <label>Artista <input id="tag-artist" type="text" maxlength="1000"></label>
+          <label>Anime (album) <input id="tag-album" type="text" maxlength="1000"></label>
+          <label>Anno <input id="tag-date" type="text" maxlength="1000"></label>
+          <label>Commento <input id="tag-comment" type="text" maxlength="1000"></label>
+          <label>Compositore <input id="tag-composer" type="text" maxlength="1000"></label>
+          <label>Genere <input id="tag-genre" type="text" maxlength="1000"></label>
+        </div>
+        <p>Un campo lasciato vuoto viene tolto dal file. Copertina e audio non vengono modificati.</p>
+        <p id="tags-error" class="errors" role="alert"></p>
+        <div class="dialog-actions">
+          <button type="button" id="tags-cancel">Annulla</button>
+          <button type="submit" id="tags-save">Salva</button>
+        </div>
+      </form>
     </dialog>
     <dialog id="options-dialog" aria-labelledby="options-title">
       <form id="options-form">
@@ -200,6 +259,13 @@
       <p id="column-order-error" role="alert"></p>
       <div id="column-options" class="column-options"></div>
       <div class="dialog-actions"><button type="button" id="close-columns">Chiudi</button></div>
+    </dialog>
+    <dialog id="library-columns-dialog" aria-labelledby="library-columns-title">
+      <h2 id="library-columns-title">Colonne visibili della libreria</h2>
+      <p>Usa le frecce per riordinare le colonne; la colonna Azione resta sempre visibile e in fondo.</p>
+      <p id="library-column-error" role="alert"></p>
+      <div id="library-column-options" class="column-options"></div>
+      <div class="dialog-actions"><button type="button" id="library-close-columns">Chiudi</button></div>
     </dialog>
     <dialog id="manual-dialog" aria-labelledby="manual-title">
       <div class="section-header"><h2 id="manual-title">Cerca la traccia su AnisongDB</h2><button type="button" id="manual-close">Chiudi</button></div>
